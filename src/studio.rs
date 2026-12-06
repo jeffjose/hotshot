@@ -7603,6 +7603,35 @@ fn keep_panels(left: bool, right: bool) {
     let _ = std::fs::write(file, format!("{} {}\n", u8::from(left), u8::from(right)));
 }
 
+/// The address, where what was named is a picture on the web, as
+/// `https://example.com/a.jpg`, rather than a file.
+fn web_address(file: &Path) -> Option<&str> {
+    file.to_str().filter(|text| ["http://", "https://"].iter().any(|scheme| text.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))))
+}
+
+/// What was named, read, and what to call it: a file from the disk, or
+/// a picture from the web fetched by `curl`, named for the last part of
+/// its address.
+fn named_file(file: &Path) -> Result<(Vec<u8>, String), String> {
+    let Some(address) = web_address(file) else {
+        let bytes = std::fs::read(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+        return Ok((bytes, file.file_stem().map_or("Picture".to_owned(), |stem| stem.to_string_lossy().into_owned())));
+    };
+    let fetched = std::process::Command::new("curl")
+        .args(["-sSfL", "--max-time", "30", "--", address])
+        .output()
+        .map_err(|error| format!("cannot fetch {address}: curl: {error}"))?;
+    if !fetched.status.success() {
+        let said = String::from_utf8_lossy(&fetched.stderr);
+        return Err(format!("cannot fetch {address}: {}", said.trim().trim_start_matches("curl: ")));
+    }
+    let last = address.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let stem = Path::new(last).file_stem().map(|stem| stem.to_string_lossy().into_owned());
+    // The host, when the address is no more than that.
+    let name = stem.filter(|stem| !stem.is_empty() && !address.ends_with(&format!("//{last}")) && !address.ends_with(&format!("//{last}/"))).unwrap_or_else(|| "Picture".to_owned());
+    Ok((fetched.stdout, name))
+}
+
 /// The canvas in a window of its own, until it is closed. With no files,
 /// the projects; with a file of the canvas, that; with pictures, a new
 /// file in Drafts with them on it.
@@ -7623,13 +7652,14 @@ pub fn run(files: &[PathBuf], options: &crate::options::Options) -> crate::x11::
     let mut pictures = Vec::new();
     let mut path = None;
     for file in files {
-        let bytes = std::fs::read(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-        if let Some(read) = read_pages(&bytes) {
+        let (bytes, name) = named_file(file)?;
+        // A canvas from the web is not one to be saved over: only a
+        // file on disk is opened as itself.
+        if let Some(read) = read_pages(&bytes).filter(|_| web_address(file).is_none()) {
             (pages, path) = (Some(read), Some(file.clone()));
             continue;
         }
         let image = Image::open(&bytes).ok_or_else(|| format!("{} is neither a picture nor a canvas", file.display()))?;
-        let name = file.file_stem().map_or("Picture".to_owned(), |stem| stem.to_string_lossy().into_owned());
         pictures.push((image, name));
     }
     let mut screen = match (pages.is_some(), pictures.is_empty()) {
@@ -8315,6 +8345,30 @@ mod tests {
         assert_eq!(studio.color_uses(0x1A1A1A), vec![(2, "text")]);
         studio.paint(Paint::Recolor(0xE5484D), Some(0xFFC53D));
         assert_eq!(studio.selection_colors(), vec![(0xFFC53D, 2), (0x1A1A1A, 1)]);
+    }
+
+    #[test]
+    fn a_picture_named_by_its_web_address_is_fetched_and_named_for_its_last_part() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut asked = [0u8; 1024];
+                let read = stream.read(&mut asked).unwrap();
+                let found = String::from_utf8_lossy(&asked[..read]).starts_with("GET /pics/cat.jpg");
+                let reply: &[u8] = if found { b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes" } else { b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
+                stream.write_all(reply).unwrap();
+            }
+        });
+        let address = PathBuf::from(format!("HTTP://127.0.0.1:{port}/pics/cat.jpg?size=large"));
+        assert_eq!(named_file(&address).unwrap(), (b"bytes".to_vec(), "cat".to_owned()));
+        let missing = named_file(Path::new(&format!("http://127.0.0.1:{port}/gone.png"))).unwrap_err();
+        assert!(missing.contains("404"), "{missing}");
+        served.join().unwrap();
+        assert_eq!(web_address(Path::new("./https:/a.png")), None);
+        assert!(named_file(Path::new("/no/such/file.png")).unwrap_err().starts_with("cannot read"));
     }
 
     #[test]

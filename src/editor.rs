@@ -2863,14 +2863,18 @@ impl Editor {
             return Outcome::Continue;
         }
         // A folder being typed into Another folder…: Tab finishes the
-        // name, Enter takes it, Esc leaves it.
+        // name, Enter takes it and saves there at once, Esc leaves it.
         if self.flyout == Some(Button::Places) && self.folder_typed.is_some() && !mods.ctrl {
             let typed = self.folder_typed.get_or_insert_with(String::new);
             match key {
                 Key::Char(letter) => typed.push(letter),
                 Key::Backspace => _ = typed.pop(),
                 Key::Tab => *typed = complete_folder(typed),
-                Key::Enter => self.take_folder(),
+                Key::Enter => {
+                    if self.take_folder() {
+                        return self.finish(Finish { save: true, ..Finish::NONE });
+                    }
+                }
                 Key::Escape => self.folder_typed = None,
                 _ => {}
             }
@@ -3940,14 +3944,14 @@ impl Editor {
 
     /// The folder typed into Another folder… taken: made if the folder it
     /// is in is there, then what Save saves to, among the others from now
-    /// on; or red where it is no folder.
-    fn take_folder(&mut self) {
-        let Some(typed) = self.folder_typed.clone() else { return };
+    /// on; or red where it is no folder. Whether it was taken.
+    fn take_folder(&mut self) -> bool {
+        let Some(typed) = self.folder_typed.clone() else { return false };
         let folder = untilde(&typed);
         let made = folder.is_dir() || (folder.parent().is_some_and(|parent| parent.is_dir()) && std::fs::create_dir(&folder).is_ok());
         if !made || !folder.is_absolute() {
             self.folder_wrong = true;
-            return;
+            return false;
         }
         let at = match self.settings.folders.iter().position(|known| *known == folder) {
             Some(at) => at,
@@ -3958,6 +3962,7 @@ impl Editor {
             }
         };
         (self.place, self.folder_typed, self.flyout) = (at, None, None);
+        true
     }
 
     /// What kind of file Save writes.
@@ -5463,7 +5468,8 @@ mod tests {
         for letter in format!("{}/new", root.display()).chars() {
             editor.key(Key::Char(letter), PLAIN);
         }
-        editor.key(Key::Enter, PLAIN);
+        // Enter takes it and saves there at once, with no Save after.
+        assert_eq!(editor.key(Key::Enter, PLAIN), Outcome::Finish(Finish { save: true, ..Finish::NONE }));
         assert!(root.join("new").is_dir());
         assert_eq!((editor.place(), editor.flyout), (1, None));
         assert_eq!(editor.folders()[1], root.join("new"));
@@ -5471,7 +5477,7 @@ mod tests {
         editor.flyout = Some(Button::Places);
         editor.choose(Cell::Folder);
         editor.folder_typed = Some("/no/such/place/at/all".into());
-        editor.key(Key::Enter, PLAIN);
+        assert_eq!(editor.key(Key::Enter, PLAIN), Outcome::Continue, "nothing saved where there is no folder");
         assert!(editor.folder_wrong && editor.folder_typed.is_some() && editor.place() == 1);
         let _ = std::fs::remove_dir_all(&root);
     }
