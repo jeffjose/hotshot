@@ -1438,7 +1438,10 @@ impl Editor {
         };
         let tray: Vec<(Option<Button>, i32)> = tray.into_iter().map(|slot| (slot, slot.map_or(gap, &mut wide))).collect();
         let groups: Vec<Vec<(Button, i32)>> = groups.iter().map(|group| group.iter().map(|&button| (button, wide(button))).collect()).collect();
-        let width = 2 * margin + groups.iter().flatten().map(|(_, wide)| wide).sum::<i32>() + (groups.len() as i32 - 1) * gap;
+        // Copy is light, where the rest show the bar between them: it is
+        // set off from the one before it, or it would be up against it.
+        let off = |button: Button| if button == Button::Copy { pad } else { 0 };
+        let width = 2 * margin + groups.iter().flatten().map(|&(button, wide)| off(button) + wide).sum::<i32>() + (groups.len() as i32 - 1) * gap;
         let height = side + 2 * margin;
         // Clear of the frame the picture is set in, when it is in one.
         let room = self.frame_room().1;
@@ -1463,6 +1466,7 @@ impl Editor {
                     x += gap;
                 }
                 for &(button, wide) in group {
+                    x += off(button);
                     let button = match button {
                         Button::Family(family) => Button::Tool(self.family[family]),
                         button => button,
@@ -7961,6 +7965,9 @@ mod tests {
         // None over another, all on the bar, and the words in their own.
         assert!(buttons.windows(2).all(|pair| pair[0].0.right() <= pair[1].0.x));
         assert!(buttons.iter().all(|(rect, _)| rect.x > bar.x && rect.right() < bar.right()));
+        // Copy, which is light, is set off from the arrow before it.
+        let [.., (arrow, _), (copy, _)] = &buttons[..] else { panic!("the bar is up") };
+        assert!(copy.x - arrow.right() >= layout.px as i32 / 2, "{arrow:?} {copy:?}");
         for (rect, button) in buttons {
             if let Some(label) = button.label() {
                 assert!(rect.w >= layout.side + editor.text.width(label, layout.px), "{label}");
