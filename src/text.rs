@@ -140,6 +140,9 @@ pub struct Text {
     /// Letters a font has been looked for, so each is only asked about once.
     sought: HashSet<char>,
     glyphs: HashMap<(usize, char, u32), (fontdue::Metrics, Vec<u8>)>,
+    /// Cached advance widths for printable ASCII (`0x20..=0x7E`) per `(font_slot, px)`:
+    /// negative entry means fall back to full `fontdue::metrics` lookup.
+    ascii_adv: HashMap<(usize, u32), [f32; 128]>,
     /// The file of the system's emoji, read the first time one is to be
     /// drawn; and whether it has been looked for.
     emoji: Option<Vec<u8>>,
@@ -335,7 +338,7 @@ impl Text {
             eprintln!("hotshot: no usable font found, text will not be drawn (set HOTSHOT_FONT to a .ttf file)");
         }
         let icons = load(include_bytes!("../assets/icons.ttf").to_vec());
-        Text { font, icons, faces: [None, None, None, None], cuts: Default::default(), cuts_read: [false; CUTS.len()], others: Vec::new(), sought: HashSet::new(), glyphs: HashMap::new(), emoji: None, emoji_sought: false, pictures: HashMap::new(), look: Look::default() }
+        Text { font, icons, faces: [None, None, None, None], cuts: Default::default(), cuts_read: [false; CUTS.len()], others: Vec::new(), sought: HashSet::new(), glyphs: HashMap::new(), ascii_adv: HashMap::new(), emoji: None, emoji_sought: false, pictures: HashMap::new(), look: Look::default() }
     }
 
     /// An emoji as a picture `px` high: from Twemoji, sharp at any size,
@@ -496,8 +499,28 @@ impl Text {
 
     /// How wide text is in one of the faces.
     pub fn width_in(&mut self, face: usize, text: &str, px: u32) -> i32 {
-        let mut width = 0.0;
+        if text.is_empty() {
+            return 0;
+        }
         let heavy = self.made(face).0;
+        if text.is_ascii() {
+            let which = self.font_with('a', face);
+            let table = self.ascii_table(which, px);
+            let mut width = 0.0f32;
+            let mut fast = true;
+            for &b in text.as_bytes() {
+                let adv = table[b as usize];
+                if adv < 0.0 {
+                    fast = false;
+                    break;
+                }
+                width += adv + heavy as f32;
+            }
+            if fast {
+                return width.ceil() as i32;
+            }
+        }
+        let mut width = 0.0;
         let mut letters = text.chars().peekable();
         while let Some(c) = letters.next() {
             let which = self.font_before(c, letters.peek().copied(), face);
@@ -508,6 +531,23 @@ impl Text {
             width += self.font(which).map_or(0.0, |font| font.metrics(c, Self::size(which, px)).advance_width) + heavy as f32;
         }
         width.ceil() as i32
+    }
+
+    fn ascii_table(&mut self, which: usize, px: u32) -> &[f32; 128] {
+        if !self.ascii_adv.contains_key(&(which, px)) {
+            let mut table = [-1.0f32; 128];
+            let size = Self::size(which, px);
+            if let Some(font) = self.font(which) {
+                for b in 0x20u8..=0x7Eu8 {
+                    let c = b as char;
+                    if font.lookup_glyph_index(c) != 0 {
+                        table[b as usize] = font.metrics(c, size).advance_width;
+                    }
+                }
+            }
+            self.ascii_adv.insert((which, px), table);
+        }
+        &self.ascii_adv[&(which, px)]
     }
 
     /// Draws one line of text whose line box has its top-left at `(x, y)`.
@@ -584,13 +624,21 @@ impl Text {
             // further right the higher it is; a heavy one laid down
             // again beside itself; a faint one, less of each pixel.
             let faint = self.look.opacity.min(256);
-            for (row, line) in coverage.chunks_exact(metrics.width.max(1)).enumerate() {
-                let lean = ((baseline - top - row as i32) as f32 * slant).round() as i32;
-                for (column, &amount) in line.iter().enumerate() {
-                    if amount > 0 {
-                        let amount = ((u32::from(amount) * faint) >> 8) as u8;
-                        for beside in 0..=heavy {
-                            canvas.blend(left + column as i32 + lean + beside, top + row as i32, color, amount);
+            if metrics.width > 0 && metrics.height > 0 {
+                if heavy == 0 && slant == 0.0 {
+                    for (row, line) in coverage.chunks_exact(metrics.width).enumerate() {
+                        canvas.blend_row(left, top + row as i32, color, faint, line);
+                    }
+                } else {
+                    for (row, line) in coverage.chunks_exact(metrics.width).enumerate() {
+                        let lean = ((baseline - top - row as i32) as f32 * slant).round() as i32;
+                        for (column, &amount) in line.iter().enumerate() {
+                            if amount > 0 {
+                                let amount = ((u32::from(amount) * faint) >> 8) as u8;
+                                for beside in 0..=heavy {
+                                    canvas.blend(left + column as i32 + lean + beside, top + row as i32, color, amount);
+                                }
+                            }
                         }
                     }
                 }

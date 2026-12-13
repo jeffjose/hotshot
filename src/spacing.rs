@@ -41,13 +41,14 @@ fn overlap(a: Edges, b: Edges) -> bool {
 }
 
 /// The gaps between boxes beside each other with nothing between them,
-/// each as the box on the left, the one on the right, and how wide.
-fn gaps_between(others: &[Edges]) -> Vec<(Edges, Edges, f32)> {
+/// each as the box on the left, the one on the right, and how wide,
+/// keeping only those whose gap satisfies `want`.
+fn gaps_between_if(others: &[Edges], want: impl Fn(f32) -> bool) -> Vec<(Edges, Edges, f32)> {
     let mut found = Vec::new();
     for &a in others {
         for &b in others {
             let gap = b[0] - a[2];
-            if gap <= 0.0 || !level(a, b) {
+            if gap <= 0.0 || !want(gap) || !level(a, b) {
                 continue;
             }
             let between = others.iter().any(|&c| c != a && c != b && level(a, c) && level(b, c) && c[0] >= a[2] && c[2] <= b[0]);
@@ -65,26 +66,49 @@ fn gaps_between(others: &[Edges]) -> Vec<(Edges, Edges, f32)> {
 /// one already between two others. And the gaps to show for it.
 pub fn equal_gap(me: Edges, others: &[Edges], reach: f32) -> Option<(f32, Vec<Gap>)> {
     let wide = me[2] - me[0];
-    let beside: Vec<Edges> = others.iter().copied().filter(|&other| level(me, other)).collect();
-    let left = beside.iter().copied().filter(|other| other[2] <= me[0] + reach).max_by(|a, b| a[2].total_cmp(&b[2]));
-    let right = beside.iter().copied().filter(|other| other[0] >= me[2] - reach).min_by(|a, b| a[0].total_cmp(&b[0]));
-    let known = gaps_between(others);
-    let mut choices: Vec<(f32, f32)> = Vec::new();
+    let mut left: Option<Edges> = None;
+    let mut right: Option<Edges> = None;
+    for &other in others {
+        if !level(me, other) {
+            continue;
+        }
+        if other[2] <= me[0] + reach && left.is_none_or(|l| other[2] > l[2]) {
+            left = Some(other);
+        }
+        if other[0] >= me[2] - reach && right.is_none_or(|r| other[0] < r[0]) {
+            right = Some(other);
+        }
+    }
+    if left.is_none() && right.is_none() {
+        return None;
+    }
+    let target_l = left.map(|l| me[0] - l[2]);
+    let target_r = right.map(|r| r[0] - me[2]);
+    let tol = reach + 0.501;
+    let known = gaps_between_if(others, |gap| {
+        target_l.is_some_and(|t| (gap - t).abs() <= tol) || target_r.is_some_and(|t| (gap - t).abs() <= tol)
+    });
+    let mut best: Option<(f32, f32)> = None;
+    let mut consider = |by: f32, gap: f32| {
+        if by.abs() <= reach && best.is_none_or(|(was, _)| by.abs() < was.abs()) {
+            best = Some((by, gap));
+        }
+    };
     if let (Some(l), Some(r)) = (left, right) {
         let gap = (r[0] - l[2] - wide) / 2.0;
         if gap > 0.0 {
-            choices.push((l[2] + gap - me[0], gap));
+            consider(l[2] + gap - me[0], gap);
         }
     }
     for &(_, _, gap) in &known {
         if let Some(l) = left {
-            choices.push((l[2] + gap - me[0], gap));
+            consider(l[2] + gap - me[0], gap);
         }
         if let Some(r) = right {
-            choices.push((r[0] - gap - wide - me[0], gap));
+            consider(r[0] - gap - wide - me[0], gap);
         }
     }
-    let (by, gap) = choices.into_iter().filter(|(by, _)| by.abs() <= reach).min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))?;
+    let (by, gap) = best?;
     let placed = [me[0] + by, me[1], me[2] + by, me[3]];
     let middle = |a: Edges, b: Edges| (a[1].max(b[1]) + a[3].min(b[3])) / 2.0;
     let same = |width: f32| (width - gap).abs() < 0.5;
@@ -146,7 +170,12 @@ pub fn snap_box(me: Edges, across: &[f32], down: &[f32], others: &[Edges], reach
     };
     let mut snapped = Snapped::default();
     let line_x = nearest([me[0], (me[0] + me[2]) / 2.0, me[2]], across);
-    match (line_x, equal_gap(me, others, reach)) {
+    let gap_x = match line_x {
+        Some((by, _)) if by == 0.0 => None,
+        Some((by, _)) => equal_gap(me, others, by.abs()),
+        None => equal_gap(me, others, reach),
+    };
+    match (line_x, gap_x) {
         (line, Some((by, gaps))) if line.is_none_or(|(line_by, _)| by.abs() < line_by.abs()) => {
             snapped.by.0 = by;
             snapped.gaps.extend(gaps);
@@ -158,7 +187,12 @@ pub fn snap_box(me: Edges, across: &[f32], down: &[f32], others: &[Edges], reach
         _ => {}
     }
     let line_y = nearest([me[1], (me[1] + me[3]) / 2.0, me[3]], down);
-    match (line_y, equal_gap_down(me, others, reach)) {
+    let gap_y = match line_y {
+        Some((by, _)) if by == 0.0 => None,
+        Some((by, _)) => equal_gap_down(me, others, by.abs()),
+        None => equal_gap_down(me, others, reach),
+    };
+    match (line_y, gap_y) {
         (line, Some((by, gaps))) if line.is_none_or(|(line_by, _)| by.abs() < line_by.abs()) => {
             snapped.by.1 = by;
             snapped.gaps.extend(gaps);
@@ -174,11 +208,13 @@ pub fn snap_box(me: Edges, across: &[f32], down: &[f32], others: &[Edges], reach
 
 /// The edges and middles of boxes, across and down, for others to snap to.
 pub fn lines_of(boxes: &[Edges]) -> (Vec<f32>, Vec<f32>) {
-    boxes.iter().map(|b| ([b[0], (b[0] + b[2]) / 2.0, b[2]], [b[1], (b[1] + b[3]) / 2.0, b[3]])).fold((Vec::new(), Vec::new()), |(mut across, mut down), (x, y)| {
-        across.extend(x);
-        down.extend(y);
-        (across, down)
-    })
+    let mut across = Vec::with_capacity(boxes.len() * 3);
+    let mut down = Vec::with_capacity(boxes.len() * 3);
+    for b in boxes {
+        across.extend([b[0], (b[0] + b[2]) * 0.5, b[2]]);
+        down.extend([b[1], (b[1] + b[3]) * 0.5, b[3]]);
+    }
+    (across, down)
 }
 
 /// How far a first copy of the boxes round `me` goes, as Figma puts one:

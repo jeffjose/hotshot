@@ -22,28 +22,34 @@ impl Rect {
         Rect::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs())
     }
 
+    #[inline(always)]
     pub fn right(&self) -> i32 {
         self.x + self.w
     }
 
+    #[inline(always)]
     pub fn bottom(&self) -> i32 {
         self.y + self.h
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.w <= 0 || self.h <= 0
     }
 
+    #[inline(always)]
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
     }
 
+    #[inline(always)]
     pub fn center(&self) -> (i32, i32) {
         (self.x + self.w / 2, self.y + self.h / 2)
     }
 
     /// The part of this rectangle that is also in `other`; empty, with
     /// no width or height, when they do not meet.
+    #[inline(always)]
     pub fn intersect(&self, other: Rect) -> Rect {
         let (x, y) = (self.x.max(other.x), self.y.max(other.y));
         let (right, bottom) = (self.right().min(other.right()), self.bottom().min(other.bottom()));
@@ -150,15 +156,63 @@ impl<'a> Canvas<'a> {
     /// that of its outer edge.
     #[allow(clippy::too_many_arguments)]
     pub fn round_outline(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, thickness: i32, color: u32) {
+        if w <= 0 || h <= 0 || thickness <= 0 {
+            return;
+        }
+        let color = color & 0xFF_FFFF;
+        if radius <= 0 {
+            let t = thickness.min(w).min(h);
+            self.fill(x, y, w, t, color);
+            let bottom_y = (y + h - t).max(y + t);
+            let bottom_h = (y + h) - bottom_y;
+            if bottom_h > 0 {
+                self.fill(x, bottom_y, w, bottom_h, color);
+            }
+            let mid_h = bottom_y - (y + t);
+            if mid_h > 0 {
+                self.fill(x, y + t, t, mid_h, color);
+                let right_x = (x + w - t).max(x + t);
+                let right_w = (x + w) - right_x;
+                if right_w > 0 {
+                    self.fill(right_x, y + t, right_w, mid_h, color);
+                }
+            }
+            return;
+        }
+        let part = Rect::new(x, y, w, h).intersect(self.clip);
+        if part.is_empty() {
+            return;
+        }
         let band = radius.max(thickness);
-        for py in y..y + h {
-            // Away from the top and bottom only the two sides have any.
-            let full = py < y + band || py >= y + h - band;
-            let spans = if full { [(x, x + w), (0, 0)] } else { [(x, x + thickness), (x + w - thickness, x + w)] };
+        let top_end = (y + band).min(part.bottom());
+        let bot_start = (y + h - band).max(part.y);
+        let thick_f = f64::from(thickness);
+        for py in part.y..part.bottom() {
+            let full = py < top_end || py >= bot_start;
+            let spans = if full {
+                let left_end = (x + band).min(part.right());
+                let right_start = (x + w - band).max(left_end);
+                // Straight horizontal bar between the two rounded corners.
+                if (py < y + thickness || py >= y + h - thickness) && left_end < right_start {
+                    let s0 = left_end.max(part.x);
+                    let s1 = right_start.min(part.right());
+                    if s0 < s1 {
+                        let row_off = (py * self.width) as usize;
+                        self.pixels[row_off + s0 as usize..row_off + s1 as usize].fill(color);
+                    }
+                }
+                [(part.x, left_end.min(part.right())), (right_start.max(part.x), part.right())]
+            } else {
+                [(part.x.max(x), part.right().min(x + thickness)), (part.x.max(x + w - thickness), part.right().min(x + w))]
+            };
             for (from, to) in spans {
                 for px in from..to {
-                    let ring = rounded_cover(px, py, x, y, w, h, radius, 0.0) - rounded_cover(px, py, x, y, w, h, radius, f64::from(thickness));
-                    self.cover(px, py, color, (ring * 256.0) as u32);
+                    let ring = rounded_cover(px, py, x, y, w, h, radius, 0.0) - rounded_cover(px, py, x, y, w, h, radius, thick_f);
+                    let amount = (ring * 256.0) as u32;
+                    if amount > 0 {
+                        let pixel = &mut self.pixels[(py * self.width + px) as usize];
+                        *pixel = mix(*pixel, color, amount.min(256));
+                    }
                 }
             }
         }
@@ -167,21 +221,64 @@ impl<'a> Canvas<'a> {
     /// A filled rectangle with rounded corners, `amount`/256 opaque.
     #[allow(clippy::too_many_arguments)]
     pub fn round_fill(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, amount: u32) {
+        if w <= 0 || h <= 0 || amount == 0 {
+            return;
+        }
+        let color = color & 0xFF_FFFF;
         let radius = radius.clamp(0, w.min(h) / 2);
-        for py in y..y + h {
-            // Only the ends of the rows at the top and bottom curve; the
-            // rest of every row is plain.
+        let part = Rect::new(x, y, w, h).intersect(self.clip);
+        if part.is_empty() {
+            return;
+        }
+        let width = self.width as usize;
+        if radius == 0 {
+            let (x0, x1) = (part.x as usize, part.right() as usize);
+            let rows = &mut self.pixels[part.y as usize * width..part.bottom() as usize * width];
+            if amount >= 256 {
+                for row in rows.chunks_exact_mut(width) {
+                    row[x0..x1].fill(color);
+                }
+            } else {
+                for row in rows.chunks_exact_mut(width) {
+                    for pixel in &mut row[x0..x1] {
+                        *pixel = mix(*pixel, color, amount);
+                    }
+                }
+            }
+            return;
+        }
+        let amt_f = f64::from(amount);
+        let solid = amount >= 256;
+        for py in part.y..part.bottom() {
+            let row = &mut self.pixels[py as usize * width..(py as usize + 1) * width];
             let curved = py < y + radius || py >= y + h - radius;
             let inset = if curved { radius } else { 0 };
-            for px in (x..x + inset).chain(x + w - inset..x + w) {
-                let cover = rounded_cover(px, py, x, y, w, h, radius, 0.0);
-                self.cover(px, py, color, (cover * f64::from(amount)) as u32);
+            if inset > 0 {
+                for px in part.x.max(x)..part.right().min(x + inset) {
+                    let cover = rounded_cover(px, py, x, y, w, h, radius, 0.0);
+                    let a = (cover * amt_f) as u32;
+                    if a > 0 {
+                        row[px as usize] = mix(row[px as usize], color, a.min(256));
+                    }
+                }
+                for px in part.x.max(x + w - inset)..part.right().min(x + w) {
+                    let cover = rounded_cover(px, py, x, y, w, h, radius, 0.0);
+                    let a = (cover * amt_f) as u32;
+                    if a > 0 {
+                        row[px as usize] = mix(row[px as usize], color, a.min(256));
+                    }
+                }
             }
-            for row in self.rows(x + inset, py, w - 2 * inset, 1) {
-                // Solid, as a panel is: the color alone, with nothing to mix.
-                match amount >= 256 {
-                    true => row.fill(color & 0xFF_FFFF),
-                    false => row.iter_mut().for_each(|pixel| *pixel = mix(*pixel, color, amount)),
+            let mid_x0 = part.x.max(x + inset);
+            let mid_x1 = part.right().min(x + w - inset);
+            if mid_x0 < mid_x1 {
+                let span = &mut row[mid_x0 as usize..mid_x1 as usize];
+                if solid {
+                    span.fill(color);
+                } else {
+                    for pixel in span {
+                        *pixel = mix(*pixel, color, amount);
+                    }
                 }
             }
         }
@@ -191,6 +288,9 @@ impl<'a> Canvas<'a> {
     /// the curve what is said to belong at each pixel there.
     pub fn round_off_with(&mut self, rect: Rect, radius: i32, under: impl Fn(i32, i32) -> u32) {
         let radius = radius.clamp(0, rect.w.min(rect.h) / 2);
+        if radius <= 0 {
+            return;
+        }
         for (corner_x, corner_y) in [(rect.x, rect.y), (rect.right() - radius, rect.y), (rect.x, rect.bottom() - radius), (rect.right() - radius, rect.bottom() - radius)] {
             for py in corner_y.max(0)..(corner_y + radius).min(self.height) {
                 for px in corner_x.max(0)..(corner_x + radius).min(self.width) {
@@ -209,33 +309,37 @@ impl<'a> Canvas<'a> {
         if part.is_empty() {
             return;
         }
+        let mut sorted: Vec<(Rect, i32)> = lit.iter().copied().filter(|(rect, _)| rect.w > 0 && rect.h > 0).collect();
+        sorted.sort_by_key(|(rect, _)| rect.x);
         let width = self.width as usize;
         let row = |(row, out): (usize, &mut [u32])| {
             let y = part.y + row as i32;
-            // Dark up to each rectangle that this row crosses and after
-            // the last, taking them from the left.
-            let mut crossed: Vec<(Rect, i32)> = lit.iter().copied().filter(|(rect, _)| y >= rect.y && y < rect.bottom() && rect.w > 0).collect();
-            crossed.sort_by_key(|(rect, _)| rect.x);
             let mut from = part.x;
-            for (rect, _) in &crossed {
-                let upto = rect.x.clamp(from, part.right());
-                out[from as usize..upto as usize].iter_mut().for_each(|pixel| *pixel = mix(0, *pixel, keep));
-                from = rect.right().clamp(from, part.right());
-            }
-            out[from as usize..part.right() as usize].iter_mut().for_each(|pixel| *pixel = mix(0, *pixel, keep));
-            // And where the row cuts a rectangle's rounded corner, dark
-            // outside the curve of it.
-            for (rect, radius) in &crossed {
-                let radius = (*radius).clamp(0, rect.w.min(rect.h) / 2);
-                if y >= rect.y + radius && y < rect.bottom() - radius {
+            for &(rect, _) in &sorted {
+                if y < rect.y || y >= rect.bottom() {
                     continue;
                 }
-                for x in (rect.x..rect.x + radius).chain(rect.right() - radius..rect.right()) {
-                    if x >= part.x && x < part.right() {
-                        let inside = rounded_cover(x, y, rect.x, rect.y, rect.w, rect.h, radius, 0.0);
-                        let pixel = &mut out[x as usize];
-                        *pixel = mix(mix(0, *pixel, keep), *pixel, (inside * 256.0) as u32);
-                    }
+                let upto = rect.x.clamp(from, part.right());
+                for pixel in &mut out[from as usize..upto as usize] {
+                    *pixel = darken_pixel(*pixel, keep);
+                }
+                from = rect.right().clamp(from, part.right());
+            }
+            for pixel in &mut out[from as usize..part.right() as usize] {
+                *pixel = darken_pixel(*pixel, keep);
+            }
+            for &(rect, radius) in &sorted {
+                if y < rect.y || y >= rect.bottom() {
+                    continue;
+                }
+                let radius = radius.clamp(0, rect.w.min(rect.h) / 2);
+                if radius == 0 || (y >= rect.y + radius && y < rect.bottom() - radius) {
+                    continue;
+                }
+                for x in (rect.x.max(part.x)..(rect.x + radius).min(part.right())).chain((rect.right() - radius).max(part.x)..rect.right().min(part.right())) {
+                    let inside = rounded_cover(x, y, rect.x, rect.y, rect.w, rect.h, radius, 0.0);
+                    let pixel = &mut out[x as usize];
+                    *pixel = mix(darken_pixel(*pixel, keep), *pixel, (inside * 256.0) as u32);
                 }
             }
         };
@@ -327,6 +431,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Blends one pixel of a letter in.
+    #[inline(always)]
     pub fn blend(&mut self, x: i32, y: i32, color: u32, coverage: u8) {
         if self.clip.contains(x, y) {
             let pixel = &mut self.pixels[(y * self.width + x) as usize];
@@ -335,28 +440,117 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Blends a horizontal row of glyph coverages starting at `(x, y)` in
+    /// one clipped pass, avoiding a per-pixel bounds check.
+    #[inline]
+    pub fn blend_row(&mut self, x: i32, y: i32, color: u32, faint: u32, coverage: &[u8]) {
+        if y < self.clip.y || y >= self.clip.bottom() || coverage.is_empty() {
+            return;
+        }
+        let start = (self.clip.x - x).max(0) as usize;
+        let end = (self.clip.right() - x).clamp(0, coverage.len() as i32) as usize;
+        if start >= end {
+            return;
+        }
+        let out_start = (y * self.width + x + start as i32) as usize;
+        let pixels = &mut self.pixels[out_start..out_start + (end - start)];
+        let cov = &coverage[start..end];
+        let color = color & 0xFF_FFFF;
+        if faint >= 256 {
+            for (pixel, &amount) in pixels.iter_mut().zip(cov) {
+                if amount == 255 {
+                    *pixel = color;
+                } else if amount > 0 {
+                    *pixel = mix(*pixel, color, u32::from(amount) + u32::from(amount >> 7));
+                }
+            }
+        } else {
+            for (pixel, &amount) in pixels.iter_mut().zip(cov) {
+                if amount > 0 {
+                    let a = (u32::from(amount) * faint) >> 8;
+                    if a > 0 {
+                        *pixel = mix(*pixel, color, a + (a >> 7));
+                    }
+                }
+            }
+        }
+    }
+
     /// Lays a shape down in a color, `amount`/256 opaque where the shape
     /// covers a pixel whole. A large one has its rows done each on its
     /// own core.
     pub fn mask(&mut self, mask: &Mask, color: u32, amount: u32) {
         let part = mask.bounds.intersect(self.clip);
-        if part.is_empty() {
+        let amount = amount.min(256);
+        if part.is_empty() || amount == 0 {
             return;
         }
+        let color = color & 0xFF_FFFF;
         let (width, across) = (self.width as usize, mask.bounds.w as usize);
         let (left, skip) = (part.x as usize, (part.x - mask.bounds.x) as usize);
         let first = (part.y - mask.bounds.y) as usize;
-        let amount = amount.min(256);
+        let span_w = part.w as usize;
         let draw = |(row, out): (usize, &mut [u32])| {
-            let alpha = &mask.alpha[(first + row) * across + skip..][..part.w as usize];
-            for (pixel, &cover) in out[left..left + part.w as usize].iter_mut().zip(alpha) {
-                if cover > 0 {
-                    *pixel = mix(*pixel, color, ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8);
+            let alpha = &mask.alpha[(first + row) * across + skip..][..span_w];
+            let pixels = &mut out[left..left + span_w];
+            let mut i = 0;
+            if amount == 256 {
+                while i + 8 <= span_w {
+                    let word = u64::from_ne_bytes(alpha[i..i + 8].try_into().unwrap());
+                    if word == 0 {
+                        i += 8;
+                        continue;
+                    }
+                    if word == u64::MAX {
+                        pixels[i..i + 8].fill(color);
+                        i += 8;
+                        continue;
+                    }
+                    for j in 0..8 {
+                        let cover = alpha[i + j];
+                        if cover == 255 {
+                            pixels[i + j] = color;
+                        } else if cover > 0 {
+                            pixels[i + j] = mix(pixels[i + j], color, u32::from(cover) + u32::from(cover >> 7));
+                        }
+                    }
+                    i += 8;
+                }
+                while i < span_w {
+                    let cover = alpha[i];
+                    if cover == 255 {
+                        pixels[i] = color;
+                    } else if cover > 0 {
+                        pixels[i] = mix(pixels[i], color, u32::from(cover) + u32::from(cover >> 7));
+                    }
+                    i += 1;
+                }
+            } else {
+                while i + 8 <= span_w {
+                    let word = u64::from_ne_bytes(alpha[i..i + 8].try_into().unwrap());
+                    if word == 0 {
+                        i += 8;
+                        continue;
+                    }
+                    for j in 0..8 {
+                        let cover = alpha[i + j];
+                        if cover > 0 {
+                            pixels[i + j] = mix(pixels[i + j], color, ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8);
+                        }
+                    }
+                    i += 8;
+                }
+                while i < span_w {
+                    let cover = alpha[i];
+                    if cover > 0 {
+                        pixels[i] = mix(pixels[i], color, ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8);
+                    }
+                    i += 1;
                 }
             }
         };
         let rows = &mut self.pixels[part.y as usize * width..part.bottom() as usize * width];
-        match part.w as usize * part.h as usize >= SHARE {
+        match span_w * part.h as usize >= SHARE {
             true => rows.par_chunks_exact_mut(width).enumerate().for_each(draw),
             false => rows.chunks_exact_mut(width).enumerate().for_each(draw),
         }
@@ -477,13 +671,15 @@ impl<'a> Canvas<'a> {
 /// rectangle with corners of `radius`, shrunk by `inset` on every side.
 /// Fractions along the edge are what make the curve smooth.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn rounded_cover(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, inset: f64) -> f64 {
     let (half_w, half_h) = (f64::from(w) / 2.0 - inset, f64::from(h) / 2.0 - inset);
     let radius = (f64::from(radius) - inset).clamp(0.0, half_w.min(half_h).max(0.0));
     // Distance from the middle, less the straight part of each side.
     let across = (f64::from(px) + 0.5 - f64::from(x) - f64::from(w) / 2.0).abs() - (half_w - radius);
     let down = (f64::from(py) + 0.5 - f64::from(y) - f64::from(h) / 2.0).abs() - (half_h - radius);
-    let outside = across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - radius;
+    let (ax, ay) = (across.max(0.0), down.max(0.0));
+    let outside = (ax * ax + ay * ay).sqrt() + across.max(down).min(0.0) - radius;
     (0.5 - outside).clamp(0.0, 1.0)
 }
 
@@ -493,7 +689,15 @@ fn rounded_cover(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, 
 pub fn round_alpha(pixels: &mut [u32], width: i32, radius: i32) {
     let height = pixels.len() as i32 / width.max(1);
     let radius = radius.clamp(0, width.min(height) / 2);
-    pixels.iter_mut().for_each(|pixel| *pixel |= 0xFF00_0000);
+    if pixels.len() >= SHARE {
+        pixels.par_chunks_mut(SHARE).for_each(|chunk| {
+            for pixel in chunk {
+                *pixel |= 0xFF00_0000;
+            }
+        });
+    } else {
+        pixels.iter_mut().for_each(|pixel| *pixel |= 0xFF00_0000);
+    }
     for (corner_x, corner_y) in [(0, 0), (width - radius, 0), (0, height - radius), (width - radius, height - radius)] {
         for py in corner_y..corner_y + radius {
             for px in corner_x..corner_x + radius {
@@ -506,9 +710,19 @@ pub fn round_alpha(pixels: &mut [u32], width: i32, radius: i32) {
 }
 
 /// Blends `amount`/256 of `b` into `a`, two channels at a time.
+#[inline(always)]
 pub fn mix(a: u32, b: u32, amount: u32) -> u32 {
-    let lerp = |mask: u32| (((a & mask) * (256 - amount) + (b & mask) * amount) >> 8) & mask;
-    lerp(0xFF00FF) | lerp(0x00FF00)
+    let inv = 256 - amount;
+    let rb = (((a & 0xFF00FF) * inv + (b & 0xFF00FF) * amount) >> 8) & 0xFF00FF;
+    let g = (((a & 0x00FF00) * inv + (b & 0x00FF00) * amount) >> 8) & 0x00FF00;
+    rb | g
+}
+
+#[inline(always)]
+fn darken_pixel(from: u32, keep: u32) -> u32 {
+    let rb = (((from & 0xFF00FF) * keep) >> 8) & 0xFF00FF;
+    let g = (((from & 0x00FF00) * keep) >> 8) & 0x00FF00;
+    rb | g
 }
 
 /// How many pixels each core is handed at a time when a whole picture is
@@ -521,12 +735,42 @@ pub fn copy_into(into: &mut [u32], from: &[u32]) {
     into.par_chunks_mut(SHARE).zip(from.par_chunks(SHARE)).for_each(|(into, from)| into.copy_from_slice(from));
 }
 
+/// Copies `dim` everywhere outside `area` and `lit` inside `area` in a single
+/// parallel pass, avoiding writing the lit region twice.
+pub fn copy_dim_with_lit(into: &mut [u32], dim: &[u32], lit: &[u32], width: i32, area: Rect) {
+    let height = into.len() as i32 / width.max(1);
+    let part = area.intersect(Rect::new(0, 0, width, height));
+    if part.is_empty() {
+        return copy_into(into, dim);
+    }
+    let w = width as usize;
+    let (x0, x1) = (part.x as usize, part.right() as usize);
+    let (y0, y1) = (part.y as usize, part.bottom() as usize);
+    into.par_chunks_exact_mut(w)
+        .zip(dim.par_chunks_exact(w))
+        .zip(lit.par_chunks_exact(w))
+        .enumerate()
+        .for_each(|(y, ((dst, d), l))| {
+            if y < y0 || y >= y1 {
+                dst.copy_from_slice(d);
+            } else {
+                if x0 > 0 {
+                    dst[..x0].copy_from_slice(&d[..x0]);
+                }
+                dst[x0..x1].copy_from_slice(&l[x0..x1]);
+                if x1 < w {
+                    dst[x1..].copy_from_slice(&d[x1..]);
+                }
+            }
+        });
+}
+
 /// Writes a darkened copy of a picture, keeping `keep`/256 of its
 /// brightness, on every core.
 pub fn darken_into(into: &mut [u32], from: &[u32], keep: u32) {
     into.par_chunks_mut(SHARE).zip(from.par_chunks(SHARE)).for_each(|(into, from)| {
-        for (pixel, from) in into.iter_mut().zip(from) {
-            *pixel = mix(0, *from, keep);
+        for (pixel, &from) in into.iter_mut().zip(from) {
+            *pixel = darken_pixel(from, keep);
         }
     });
 }
@@ -600,6 +844,56 @@ const BAND: usize = 32;
 /// More rectangles than this are sent as the one that holds them all.
 const MOST_PARTS: usize = 48;
 
+/// First index where two unequal slices of equal length differ, scanning
+/// 16 pixels at a time with slice equality (`memcmp`).
+#[inline]
+fn first_diff(a: &[u32], b: &[u32]) -> usize {
+    const STEP: usize = 16;
+    let mut i = 0;
+    while i + STEP <= a.len() {
+        if a[i..i + STEP] != b[i..i + STEP] {
+            for j in 0..STEP {
+                if a[i + j] != b[i + j] {
+                    return i + j;
+                }
+            }
+        }
+        i += STEP;
+    }
+    while i < a.len() {
+        if a[i] != b[i] {
+            return i;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Last index (>= `first`) where two slices of equal length differ.
+#[inline]
+fn last_diff(a: &[u32], b: &[u32], first: usize) -> usize {
+    const STEP: usize = 16;
+    let mut end = a.len();
+    while end >= first + STEP {
+        let start = end - STEP;
+        if a[start..end] != b[start..end] {
+            for j in (start..end).rev() {
+                if a[j] != b[j] {
+                    return j;
+                }
+            }
+        }
+        end = start;
+    }
+    while end > first {
+        end -= 1;
+        if a[end] != b[end] {
+            return end;
+        }
+    }
+    first
+}
+
 /// Where one picture differs from another of the same size, as a few
 /// rectangles, bringing the other up to date as it goes. Handing the
 /// display only these is what keeps a small change cheap on a large
@@ -617,12 +911,15 @@ pub fn changed(now: &[u32], was: &mut [u32], width: usize) -> Vec<Rect> {
                 return None;
             }
             let mut span: Option<(usize, usize)> = None;
-            for (now, was) in now.chunks(width).zip(was.chunks(width)) {
-                let Some(first) = now.iter().zip(was).position(|(a, b)| a != b) else { continue };
-                let last = now.iter().zip(was).rposition(|(a, b)| a != b).unwrap_or(first);
+            for (now_row, was_row) in now.chunks(width).zip(was.chunks_mut(width)) {
+                if now_row == was_row {
+                    continue;
+                }
+                let first = first_diff(now_row, was_row);
+                let last = last_diff(now_row, was_row, first);
+                was_row[first..=last].copy_from_slice(&now_row[first..=last]);
                 span = Some(span.map_or((first, last), |(left, right)| (left.min(first), right.max(last))));
             }
-            was.copy_from_slice(now);
             span
         })
         .collect();

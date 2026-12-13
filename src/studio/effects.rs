@@ -103,12 +103,14 @@ impl Lit {
         let away = match self.round {
             true => {
                 let (rx, ry) = (hw.max(0.5), hh.max(0.5));
-                ((dx / rx).hypot(dy / ry) - 1.0) * rx.min(ry)
+                let (nx, ny) = (dx / rx, dy / ry);
+                ((nx * nx + ny * ny).sqrt() - 1.0) * rx.min(ry)
             }
             false => {
                 let radius = self.radius.clamp(0.0, hw.min(hh));
                 let (qx, qy) = (dx - hw + radius, dy - hh + radius);
-                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+                let (ax, ay) = (qx.max(0.0), qy.max(0.0));
+                (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - radius
             }
         };
         (0.5 - away).clamp(0.0, 1.0)
@@ -282,21 +284,35 @@ impl Doc {
                 // gaussian, and each reaches its radius further.
                 let radius = ((reach * 0.6).round() as i32).max(1);
                 let want = seen.inflate(3 * radius).intersect(whole);
-                let mut planes = premultiplied(&self.beneath(index, out, part, want, times, text));
-                for plane in &mut planes {
+                let under = self.beneath(index, out, part, want, times, text);
+                let mut planes = premultiplied_u32(&under);
+                let (ww, wh, rad) = (want.w as usize, want.h as usize, radius as usize);
+                planes.par_iter_mut().for_each(|plane| {
+                    let mut tmp = vec![0u32; plane.len()];
                     for _ in 0..3 {
-                        *plane = box_pass(plane, want.w as usize, want.h as usize, radius as usize, true);
+                        box_pass_horiz_u32(plane, &mut tmp, ww, wh, rad);
+                        std::mem::swap(plane, &mut tmp);
                     }
                     for _ in 0..3 {
-                        *plane = box_pass(plane, want.w as usize, want.h as usize, radius as usize, false);
+                        box_pass_vert_u32(plane, &mut tmp, ww, wh, rad);
+                        std::mem::swap(plane, &mut tmp);
                     }
-                }
-                for y in seen.y..seen.bottom() {
-                    for x in seen.x..seen.right() {
-                        let at = ((y - want.y) * want.w + x - want.x) as usize;
-                        out[((y - part.y) * part.w + x - part.x) as usize] = unpremultiplied([planes[0][at], planes[1][at], planes[2][at], planes[3][at]]);
+                });
+                let (p0, p1, p2, p3) = (&planes[0], &planes[1], &planes[2], &planes[3]);
+                let part_w = part.w as usize;
+                let seen_w = seen.w as usize;
+                let dst_x = (seen.x - part.x) as usize;
+                let src_x = (seen.x - want.x) as usize;
+                let rows = &mut out[((seen.y - part.y) * part.w) as usize..((seen.bottom() - part.y) * part.w) as usize];
+                rows.par_chunks_mut(part_w).enumerate().for_each(|(row, line)| {
+                    let y = seen.y + row as i32;
+                    let src_base = (y - want.y) as usize * ww + src_x;
+                    let dst = &mut line[dst_x..dst_x + seen_w];
+                    for i in 0..seen_w {
+                        let at = src_base + i;
+                        dst[i] = unpremultiplied_u32([p0[at], p1[at], p2[at], p3[at]]);
                     }
-                }
+                });
             }
             _ => {
                 let cell = (reach.round() as i32).max(2);
@@ -398,14 +414,53 @@ fn premultiply(pixel: u32) -> [i64; 4] {
     [alpha * 257, i64::from((pixel >> 16) as u8) * alpha, i64::from((pixel >> 8) as u8) * alpha, i64::from(pixel as u8) * alpha]
 }
 
-/// A picture as four planes: how opaque, and red, green and blue times that.
-fn premultiplied(pixels: &[u32]) -> [Vec<i64>; 4] {
-    let mut planes: [Vec<i64>; 4] = std::array::from_fn(|_| Vec::with_capacity(pixels.len()));
-    for &pixel in pixels {
-        let channels = premultiply(pixel);
-        (0..4).for_each(|channel| planes[channel].push(channels[channel]));
+/// A picture as four `u32` planes: alpha (`0..=65535`) and premultiplied R, G, B.
+fn premultiplied_u32(pixels: &[u32]) -> [Vec<u32>; 4] {
+    let n = pixels.len();
+    let (mut p0, mut p1, mut p2, mut p3) = (vec![0u32; n], vec![0u32; n], vec![0u32; n], vec![0u32; n]);
+    if n >= 1 << 15 {
+        const CHUNK: usize = 1 << 14;
+        p0.par_chunks_mut(CHUNK)
+            .zip(p1.par_chunks_mut(CHUNK))
+            .zip(p2.par_chunks_mut(CHUNK))
+            .zip(p3.par_chunks_mut(CHUNK))
+            .zip(pixels.par_chunks(CHUNK))
+            .for_each(|((((c0, c1), c2), c3), src)| {
+                for i in 0..src.len() {
+                    let pixel = src[i];
+                    let alpha = pixel >> 24;
+                    c0[i] = alpha * 257;
+                    c1[i] = ((pixel >> 16) & 0xFF) * alpha;
+                    c2[i] = ((pixel >> 8) & 0xFF) * alpha;
+                    c3[i] = (pixel & 0xFF) * alpha;
+                }
+            });
+    } else {
+        for (i, &pixel) in pixels.iter().enumerate() {
+            let alpha = pixel >> 24;
+            p0[i] = alpha * 257;
+            p1[i] = ((pixel >> 16) & 0xFF) * alpha;
+            p2[i] = ((pixel >> 8) & 0xFF) * alpha;
+            p3[i] = (pixel & 0xFF) * alpha;
+        }
     }
-    planes
+    [p0, p1, p2, p3]
+}
+
+/// A pixel back from `u32` alpha and premultiplied channels.
+#[inline(always)]
+fn unpremultiplied_u32([alpha, red, green, blue]: [u32; 4]) -> u32 {
+    if alpha < 129 {
+        return 0;
+    }
+    if alpha == 65535 {
+        return 0xFF00_0000 | (((red + 127) / 255).min(255) << 16) | (((green + 127) / 255).min(255) << 8) | ((blue + 127) / 255).min(255);
+    }
+    let half = alpha >> 1;
+    let r = ((red * 257 + half) / alpha).min(255);
+    let g = ((green * 257 + half) / alpha).min(255);
+    let b = ((blue * 257 + half) / alpha).min(255);
+    (((alpha + 128) / 257).min(255)) << 24 | r << 16 | g << 8 | b
 }
 
 /// A pixel back from how opaque it is and its colors times that.
@@ -417,24 +472,152 @@ fn unpremultiplied([alpha, red, green, blue]: [i64; 4]) -> u32 {
     (((alpha + 128) / 257).clamp(0, 255) as u32) << 24 | channel(red) << 16 | channel(green) << 8 | channel(blue)
 }
 
-/// Each value the average of those within a radius of it along its row,
-/// or down its column: past the ends, the value at the end.
-fn box_pass(values: &[i64], w: usize, h: usize, radius: usize, across: bool) -> Vec<i64> {
-    let (count, lines, stride, step) = if across { (w, h, 1, w) } else { (h, w, w, 1) };
-    let span = (2 * radius + 1) as i64;
-    let mut out = vec![0; values.len()];
-    if count == 0 {
-        return out;
+/// Horizontal box-blur pass with edge clamping, parallelized across rows and
+/// using exact 64-bit reciprocal multiplication instead of integer division.
+fn box_pass_horiz_u32(values: &[u32], out: &mut [u32], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 {
+        return;
     }
-    for line in 0..lines {
-        let at = |i: isize| values[line * step + i.clamp(0, count as isize - 1) as usize * stride];
-        let mut sum: i64 = (-(radius as isize)..=radius as isize).map(at).sum();
-        for i in 0..count {
-            out[line * step + i * stride] = (sum + span / 2) / span;
-            sum += at(i as isize + radius as isize + 1) - at(i as isize - radius as isize);
+    let span = (2 * radius + 1) as u64;
+    let half = span >> 1;
+    let exact_fast = span <= 2047;
+    let mult = if exact_fast { ((1u64 << 38) + span - 1) / span } else { 0 };
+    let div_span = |sum: u64| -> u32 {
+        if exact_fast {
+            (((sum + half) * mult) >> 38) as u32
+        } else {
+            ((sum + half) / span) as u32
+        }
+    };
+    let max_x = w - 1;
+    let r = radius as isize;
+    let row_fn = |(src, dst): (&[u32], &mut [u32])| {
+        let mut sum: u64 = u64::from(src[0]) * (radius as u64 + 1);
+        for i in 1..=radius {
+            sum += u64::from(src[i.min(max_x)]);
+        }
+        if w > 2 * radius + 1 {
+            let s0 = u64::from(src[0]);
+            for i in 0..radius {
+                dst[i] = div_span(sum);
+                sum = sum + u64::from(src[i + radius + 1]) - s0;
+            }
+            for i in radius..w - radius - 1 {
+                dst[i] = div_span(sum);
+                sum = sum + u64::from(src[i + radius + 1]) - u64::from(src[i - radius]);
+            }
+            let slast = u64::from(src[max_x]);
+            for i in w - radius - 1..w {
+                dst[i] = div_span(sum);
+                sum = sum + slast - u64::from(src[i - radius]);
+            }
+        } else {
+            let wi = max_x as isize;
+            for i in 0..w {
+                dst[i] = div_span(sum);
+                let add = (i as isize + r + 1).clamp(0, wi) as usize;
+                let sub = (i as isize - r).clamp(0, wi) as usize;
+                sum = sum + u64::from(src[add]) - u64::from(src[sub]);
+            }
+        }
+    };
+    if w * h >= 1 << 14 {
+        values.par_chunks_exact(w).zip(out.par_chunks_exact_mut(w)).for_each(row_fn);
+    } else {
+        values.chunks_exact(w).zip(out.chunks_exact_mut(w)).for_each(row_fn);
+    }
+}
+
+/// Vertical box-blur pass with edge clamping, streaming row-by-row over
+/// disjoint vertical tiles in parallel across all cores with exact reciprocal
+/// multiplication.
+fn box_pass_vert_u32(values: &[u32], out: &mut [u32], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let span = (2 * radius + 1) as u64;
+    let half = span >> 1;
+    let exact_fast = span <= 2047;
+    let mult = if exact_fast { ((1u64 << 38) + span - 1) / span } else { 0 };
+    let max_y = h - 1;
+    let init_mult = radius as u64 + 1;
+    let r = radius as isize;
+    let hi = max_y as isize;
+    let tile_w = 64usize;
+    let tiles = w.div_ceil(tile_w);
+    if w * h >= 1 << 14 && tiles >= 2 {
+        // Each tile writes to disjoint column ranges `[x0..x1)` across every row.
+        let out_ptr = out.as_mut_ptr() as usize;
+        (0..tiles).into_par_iter().for_each(|tile| {
+            let x0 = tile * tile_w;
+            let x1 = (x0 + tile_w).min(w);
+            let tw = x1 - x0;
+            let mut col_sums = [0u64; 64];
+            let sums = &mut col_sums[..tw];
+            let first = &values[x0..x1];
+            for (s, &v) in sums.iter_mut().zip(first) {
+                *s = u64::from(v) * init_mult;
+            }
+            for y in 1..=radius {
+                let row = &values[y.min(max_y) * w + x0..y.min(max_y) * w + x1];
+                for (s, &v) in sums.iter_mut().zip(row) {
+                    *s += u64::from(v);
+                }
+            }
+            let base = out_ptr as *mut u32;
+            for y in 0..h {
+                // SAFETY: each tile owns the exclusive column range `[x0..x1)` in every row `y`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(base.add(y * w + x0), tw) };
+                if exact_fast {
+                    for (d, &s) in dst.iter_mut().zip(sums.iter()) {
+                        *d = (((s + half) * mult) >> 38) as u32;
+                    }
+                } else {
+                    for (d, &s) in dst.iter_mut().zip(sums.iter()) {
+                        *d = ((s + half) / span) as u32;
+                    }
+                }
+                let add_y = (y as isize + r + 1).clamp(0, hi) as usize;
+                let sub_y = (y as isize - r).clamp(0, hi) as usize;
+                let add_row = &values[add_y * w + x0..add_y * w + x1];
+                let sub_row = &values[sub_y * w + x0..sub_y * w + x1];
+                for ((s, &a), &b) in sums.iter_mut().zip(add_row).zip(sub_row) {
+                    *s = *s + u64::from(a) - u64::from(b);
+                }
+            }
+        });
+        return;
+    }
+    let mut col_sums = vec![0u64; w];
+    let first_row = &values[0..w];
+    for (s, &v) in col_sums.iter_mut().zip(first_row) {
+        *s = u64::from(v) * init_mult;
+    }
+    for y in 1..=radius {
+        let row = &values[y.min(max_y) * w..(y.min(max_y) + 1) * w];
+        for (s, &v) in col_sums.iter_mut().zip(row) {
+            *s += u64::from(v);
         }
     }
-    out
+    for y in 0..h {
+        let dst = &mut out[y * w..(y + 1) * w];
+        if exact_fast {
+            for (d, &s) in dst.iter_mut().zip(&col_sums) {
+                *d = (((s + half) * mult) >> 38) as u32;
+            }
+        } else {
+            for (d, &s) in dst.iter_mut().zip(&col_sums) {
+                *d = ((s + half) / span) as u32;
+            }
+        }
+        let add_y = (y as isize + r + 1).clamp(0, hi) as usize;
+        let sub_y = (y as isize - r).clamp(0, hi) as usize;
+        let add_row = &values[add_y * w..(add_y + 1) * w];
+        let sub_row = &values[sub_y * w..(sub_y + 1) * w];
+        for ((s, &a), &b) in col_sums.iter_mut().zip(add_row).zip(sub_row) {
+            *s = *s + u64::from(a) - u64::from(b);
+        }
+    }
 }
 
 #[cfg(test)]

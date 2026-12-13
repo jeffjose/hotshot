@@ -19,11 +19,24 @@ pub fn encode(width: u32, height: u32, pixels: &[u32], alpha: bool) -> Result<Ve
     // worth every core.
     let each = if alpha { 4 } else { 3 };
     let mut bytes = vec![0u8; pixels.len() * each];
-    bytes.par_chunks_mut(each << 12).zip(pixels.par_chunks(1 << 12)).for_each(|(bytes, pixels)| {
-        for (out, pixel) in bytes.chunks_exact_mut(each).zip(pixels) {
-            out.copy_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8, (pixel >> 24) as u8][..each]);
-        }
-    });
+    if alpha {
+        bytes.par_chunks_mut(4 << 14).zip(pixels.par_chunks(1 << 14)).for_each(|(bytes, pixels)| {
+            for (out, &pixel) in bytes.chunks_exact_mut(4).zip(pixels) {
+                out[0] = (pixel >> 16) as u8;
+                out[1] = (pixel >> 8) as u8;
+                out[2] = pixel as u8;
+                out[3] = (pixel >> 24) as u8;
+            }
+        });
+    } else {
+        bytes.par_chunks_mut(3 << 14).zip(pixels.par_chunks(1 << 14)).for_each(|(bytes, pixels)| {
+            for (out, &pixel) in bytes.chunks_exact_mut(3).zip(pixels) {
+                out[0] = (pixel >> 16) as u8;
+                out[1] = (pixel >> 8) as u8;
+                out[2] = pixel as u8;
+            }
+        });
+    }
     let mut png = Vec::with_capacity(bytes.len() / 4);
     let mut encoder = png::Encoder::new(&mut png, width, height);
     encoder.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });

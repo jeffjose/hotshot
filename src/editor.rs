@@ -4349,15 +4349,23 @@ impl Editor {
         let (px, pad) = (layout.px, layout.px as i32 / 2);
         let accent = self.settings.accent;
 
-        // Nothing is darkened until an area is being dragged out, or has
-        // been: until then the screen shows just as it was, so that
-        // hotshot starting is not a flash of the whole of it going dark.
-        canvas::copy_into(out, if self.selection.is_some() { &self.dim } else { &self.shot.pixels });
         // The frame the picture is set in, where it will be: round the
         // selection, over whatever of the screen that takes. Not while
         // the selection is being reshaped, which changes it every frame.
         let reshaping = matches!(self.drag, Drag::Select { begun: true, .. } | Drag::Resize { .. });
         let framed = self.selection.filter(|_| !self.frame.is_plain() && !reshaping);
+        let window = if self.drag == Drag::None && self.selection.is_none() { self.window } else { None };
+        let lit = self.selection.or(window.filter(|_| self.settings.windows == Windows::Bright));
+        let round = self.corner_radius();
+        let single_pass_lit = framed.is_none() && round == 0 && self.selection.is_some();
+        if let (true, Some(area)) = (single_pass_lit, lit) {
+            canvas::copy_dim_with_lit(out, &self.dim, &self.shot.pixels, width, area);
+        } else {
+            // Nothing is darkened until an area is being dragged out, or has
+            // been: until then the screen shows just as it was, so that
+            // hotshot starting is not a flash of the whole of it going dark.
+            canvas::copy_into(out, if self.selection.is_some() { &self.dim } else { &self.shot.pixels });
+        }
         if let Some(area) = framed {
             let (room, radius, scale) = (self.frame_room(), self.corner_radius(), self.scale());
             // With a window, where the selection is says how dark its bar
@@ -4401,7 +4409,7 @@ impl Editor {
         }
         // What the corners of the picture show, outside their curve:
         // the frame, where there is one, and the darkened screen.
-        let behind: Vec<(i32, i32, u32)> = match (self.selection, self.corner_radius()) {
+        let behind: Vec<(i32, i32, u32)> = match (self.selection, round) {
             (Some(area), radius) if radius > 0 => [(area.x, area.y), (area.right() - radius, area.y), (area.x, area.bottom() - radius), (area.right() - radius, area.bottom() - radius)]
                 .into_iter()
                 .flat_map(|(x, y)| (0..radius * radius).map(move |at| (x + at % radius, y + at / radius)))
@@ -4413,11 +4421,10 @@ impl Editor {
         // What is selected shows as it is, and the rest darkened. Before
         // there is a selection nothing is; the window a click would take
         // is told by a line round it.
-        let window = if self.drag == Drag::None && self.selection.is_none() { self.window } else { None };
-        let lit = self.selection.or(window.filter(|_| self.settings.windows == Windows::Bright));
-        let round = self.corner_radius();
         if let Some(area) = lit {
-            canvas::copy_rect(out, &self.shot.pixels, width, area);
+            if !single_pass_lit {
+                canvas::copy_rect(out, &self.shot.pixels, width, area);
+            }
             // The mouse pointer, where it is wanted in the picture:
             // under whatever is drawn, as the screen itself is.
             if let (Some(arrow), true) = (&self.arrow, self.arrow_shows) {

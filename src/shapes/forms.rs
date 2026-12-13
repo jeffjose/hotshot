@@ -561,6 +561,57 @@ impl Shape {
         (lines, high, px, (x, top, w, h))
     }
 
+    /// Just the bounding rectangle of `section_tag` without allocating line strings.
+    pub(super) fn section_tag_rect(&self, text: &mut Text) -> (f32, f32, f32, f32) {
+        let px = ((self.font_px as f32 * 1.3).round() as u32).max(8);
+        let high = Text::line_height(px);
+        let (pad, gap) = (px as f32 * 0.5, px as f32 * 0.45);
+        let heavy = (px as i32 / 14).max(1);
+        let mut wide = 0i32;
+        let mut count = 0usize;
+        for line in self.text.lines() {
+            wide = wide.max(text.width_in(self.face, line, px) + heavy * line.chars().count() as i32);
+            count += 1;
+        }
+        let (x, y, _, _) = self.frame();
+        let (w, h) = (wide as f32 + 2.0 * pad, count as f32 * high as f32 + pad * 0.8);
+        let top = y - h - gap;
+        (x, top, w, h)
+    }
+
+    /// Public entry point to draw only the shape's label (words/tag/dots),
+    /// used when its body was already rasterized in a parallel mask batch.
+    pub fn draw_label_only(&self, canvas: &mut Canvas, text: &mut Text) {
+        self.draw_label(canvas, text);
+    }
+
+    /// Conservative bounding rectangle covering everything `draw_label` touches.
+    pub fn label_draw_bounds(&self, text: &mut Text) -> Rect {
+        if !self.section
+            && self.status == 0
+            && self.votes == 0
+            && self.form != FORM_TABLE
+            && !self.text.is_empty()
+            && !(self.tool == Tool::Rect && self.form == FORM_BOX && ui_kind(&self.text).is_some())
+            && matches!(self.tool, Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow)
+        {
+            let (lines, high) = self.label_lines(text);
+            if lines.is_empty() {
+                return Rect::default();
+            }
+            let pad = (high / 2).max(6) + 4;
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for (_, left, top, wide) in &lines {
+                x0 = x0.min(left.floor() as i32 - pad);
+                y0 = y0.min(top.floor() as i32 - pad);
+                x1 = x1.max(left.ceil() as i32 + *wide + pad);
+                y1 = y1.max(top.ceil() as i32 + high + pad);
+            }
+            return Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
+        }
+        self.bounds(text).inflate((self.stroke * 3.0) as i32 + 8)
+    }
+
     /// Its words, and on a board's box what it stands for and the dots it
     /// carries: a rough piece of a screen in place of the words that name
     /// it, a status dot at its top right, and its votes along its top.

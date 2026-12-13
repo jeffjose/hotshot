@@ -77,21 +77,54 @@ pub fn read(bytes: &[u8]) -> Option<(i32, i32, Vec<u32>)> {
 /// it is made from where it is made smaller, and the nearest where it
 /// is made larger.
 pub fn sized(pixels: &[u32], width: i32, height: i32, wide: i32, high: i32) -> Vec<u32> {
-    let mut out = Vec::with_capacity((wide * high) as usize);
-    for y in 0..high {
+    use rayon::prelude::*;
+    if wide <= 0 || high <= 0 || width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let (wu, hu, w_in) = (wide as usize, high as usize, width as usize);
+    let mut out = vec![0u32; wu * hu];
+    // Fast exact 2x2 box-filter path (the common mipmap downsample case).
+    if width == wide * 2 && height == high * 2 {
+        let row_fn = |(y, dst): (usize, &mut [u32])| {
+            let r0 = &pixels[(y * 2) * w_in..(y * 2 + 1) * w_in];
+            let r1 = &pixels[(y * 2 + 1) * w_in..(y * 2 + 2) * w_in];
+            for x in 0..wu {
+                let (p0, p1, p2, p3) = (r0[x * 2], r0[x * 2 + 1], r1[x * 2], r1[x * 2 + 1]);
+                let rb = (((p0 & 0x00FF_00FF) + (p1 & 0x00FF_00FF) + (p2 & 0x00FF_00FF) + (p3 & 0x00FF_00FF)) >> 2) & 0x00FF_00FF;
+                let ag = ((((p0 >> 8) & 0x00FF_00FF) + ((p1 >> 8) & 0x00FF_00FF) + ((p2 >> 8) & 0x00FF_00FF) + ((p3 >> 8) & 0x00FF_00FF)) >> 2) & 0x00FF_00FF;
+                dst[x] = rb | (ag << 8);
+            }
+        };
+        if wu * hu >= 1 << 14 {
+            out.par_chunks_exact_mut(wu).enumerate().for_each(row_fn);
+        } else {
+            out.chunks_exact_mut(wu).enumerate().for_each(row_fn);
+        }
+        return out;
+    }
+    let row_fn = |(y, dst): (usize, &mut [u32])| {
+        let y = y as i32;
         let (top, bottom) = (y * height / high, ((y + 1) * height / high).max(y * height / high + 1).min(height));
         for x in 0..wide {
             let (left, right) = (x * width / wide, ((x + 1) * width / wide).max(x * width / wide + 1).min(width));
-            let (mut sum, mut count) = ([0u32; 4], 0u32);
+            let (mut s0, mut s1, mut s2, mut s3, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
             for row in top..bottom {
-                for pixel in &pixels[(row * width + left) as usize..(row * width + right) as usize] {
-                    [24, 16, 8, 0].iter().enumerate().for_each(|(part, shift)| sum[part] += pixel >> shift & 0xFF);
+                for &pixel in &pixels[(row * width + left) as usize..(row * width + right) as usize] {
+                    s0 += pixel >> 24;
+                    s1 += pixel >> 16 & 0xFF;
+                    s2 += pixel >> 8 & 0xFF;
+                    s3 += pixel & 0xFF;
                     count += 1;
                 }
             }
             let count = count.max(1);
-            out.push((sum[0] / count) << 24 | (sum[1] / count) << 16 | (sum[2] / count) << 8 | sum[3] / count);
+            dst[x as usize] = (s0 / count) << 24 | (s1 / count) << 16 | (s2 / count) << 8 | (s3 / count);
         }
+    };
+    if wu * hu >= 1 << 14 {
+        out.par_chunks_exact_mut(wu).enumerate().for_each(row_fn);
+    } else {
+        out.chunks_exact_mut(wu).enumerate().for_each(row_fn);
     }
     out
 }

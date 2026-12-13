@@ -59,7 +59,7 @@ pub(super) const WORDS_PX: u32 = 16;
 pub(super) const MOST_PX: u32 = 999;
 pub(super) const LINE: f32 = 2.0;
 /// How far apart the dots of the paper are, on the page.
-const DOT_STEP: f32 = 18.0;
+pub(super) const DOT_STEP: f32 = 18.0;
 /// The size a box clicked out with no drag is, before two have been
 /// drawn the same; and a sticky note's.
 pub(super) const BOX: (f32, f32) = (160.0, 72.0);
@@ -709,9 +709,8 @@ impl Studio {
     /// go as the page is moved and grow as it is zoomed; fewer as it is
     /// zoomed out, so they never crowd.
     pub(super) fn draw_paper(&self, out: &mut [u32], view: Rect) {
-        let width = self.width;
+        let width = self.width as usize;
         let (paper, dots) = self.paper();
-        out.par_chunks_mut(1 << 16).for_each(|part| part.fill(paper));
         let mut step = DOT_STEP * self.zoom;
         while step < 9.0 {
             step *= 2.0;
@@ -719,22 +718,40 @@ impl Studio {
         let big = if self.zoom >= 1.6 { 2 } else { 1 };
         let first = |pan: f32| pan.rem_euclid(step);
         let (ox, oy) = (first(self.pan.0), first(self.pan.1));
-        let mut y = view.y as f32 + oy;
-        while y < view.bottom() as f32 {
-            let mut x = view.x as f32 + ox;
-            while x < view.right() as f32 {
-                let (px, py) = (x as i32, y as i32);
-                for dy in 0..big {
-                    for dx in 0..big {
-                        if px + dx < view.right() && py + dy < view.bottom() {
-                            out[((py + dy) * width + px + dx) as usize] = dots;
-                        }
-                    }
+        let mut xs: Vec<usize> = Vec::with_capacity(((view.w as f32 / step) as usize + 2) * big as usize);
+        let mut x = view.x as f32 + ox;
+        let right = view.right();
+        while x < right as f32 {
+            let px = x as i32;
+            for dx in 0..big {
+                if px + dx < right {
+                    xs.push((px + dx) as usize);
                 }
-                x += step;
+            }
+            x += step;
+        }
+        let mut dot_rows = vec![false; self.height.max(0) as usize];
+        let mut y = view.y as f32 + oy;
+        let bottom = view.bottom();
+        while y < bottom as f32 {
+            let py = y as i32;
+            for dy in 0..big {
+                if py + dy < bottom && py + dy >= 0 {
+                    dot_rows[(py + dy) as usize] = true;
+                }
             }
             y += step;
         }
+        // Fill paper and paint dots in a single parallel pass over rows so
+        // the framebuffer is only written once.
+        out.par_chunks_exact_mut(width).enumerate().for_each(|(row, line)| {
+            line.fill(paper);
+            if dot_rows[row] {
+                for &px in &xs {
+                    line[px] = dots;
+                }
+            }
+        });
     }
 
     /// A control of the board's drawn: the switch, a tool, or a part of the

@@ -722,15 +722,45 @@ impl Doc {
 
     /// The same of some of its layers alone, from one up to before another.
     pub(super) fn render_range_stopping(&self, range: (usize, usize), times: f32, part: Rect, text: &mut Text, stop: &mut dyn FnMut() -> bool) -> Option<Vec<u32>> {
-        let mut out = vec![0u32; (part.w.max(0) * part.h.max(0)) as usize];
-        let band = ((part.h + 7) / 8).max(128);
+        let len = (part.w.max(0) * part.h.max(0)) as usize;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let wide = part.w as usize;
+        let bg = if self.area.is_some() { Fill::None } else { self.background };
+        let firsts = stacks::fill_firsts(self);
+        let sections = match self.board {
+            Some((board::look::DIAGRAM, ..)) => board::look::sections(&self.layers),
+            _ => Vec::new(),
+        };
+        let band = ((part.h + 3) / 4).max(128);
+        if matches!(bg, Fill::None) {
+            let mut out = vec![0u32; len];
+            for top in (0..part.h.max(0)).step_by(band as usize) {
+                if stop() {
+                    return None;
+                }
+                let h = band.min(part.h - top);
+                let rows = Rect::new(part.x, part.y + top, part.w, h);
+                let slice = &mut out[top as usize * wide..(top + h) as usize * wide];
+                self.render_layers_into(slice, range.0, range.1, times, rows, None, false, &firsts, &sections, text);
+            }
+            return Some(out);
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(len);
         for top in (0..part.h.max(0)).step_by(band as usize) {
             if stop() {
                 return None;
             }
-            let rows = Rect::new(part.x, part.y + top, part.w, band.min(part.h - top));
-            let pixels = self.render_range(range, times, rows, text);
-            out[(top * part.w) as usize..][..pixels.len()].copy_from_slice(&pixels);
+            let h = band.min(part.h - top);
+            let rows = Rect::new(part.x, part.y + top, part.w, h);
+            let band_len = h as usize * wide;
+            let start = top as usize * wide;
+            self.fill_bg_uninit(&mut out.spare_capacity_mut()[..band_len], bg, times, rows);
+            // SAFETY: `fill_bg_uninit` initializes every element of `spare_capacity_mut()[..band_len]`.
+            unsafe { out.set_len(start + band_len); }
+            let slice = &mut out[start..start + band_len];
+            self.render_layers_into(slice, range.0, range.1, times, rows, None, true, &firsts, &sections, text);
         }
         Some(out)
     }
@@ -740,6 +770,12 @@ impl Doc {
     /// shapes and the text on it are as sharp however large it is shown.
     pub fn render_part(&self, times: f32, part: Rect, text: &mut Text) -> Vec<u32> {
         self.render_under(self.layers.len(), times, part, text)
+    }
+
+    /// Same as `render_part`, using precomputed scaled layer reaches to cull
+    /// off-damage layers before scaling or measuring them.
+    pub(super) fn render_part_with_reaches(&self, times: f32, part: Rect, reaches: &[Rect], text: &mut Text) -> Vec<u32> {
+        self.render_between_reaches(0, self.layers.len(), times, part, Some(reaches), text)
     }
 
     /// The same of the background and only so many of the layers, the
@@ -756,56 +792,200 @@ impl Doc {
 
     /// The background and the layers from one up to before another.
     fn render_between(&self, from: usize, count: usize, times: f32, part: Rect, text: &mut Text) -> Vec<u32> {
-        let (wide, high) = (((self.width as f32 * times).round() as i32).max(1) as f32, ((self.height as f32 * times).round() as i32).max(1) as f32);
-        let mut out = vec![0u32; (part.w.max(0) * part.h.max(0)) as usize];
-        if out.is_empty() {
-            return out;
+        self.render_between_reaches(from, count, times, part, None, text)
+    }
+
+    fn render_between_reaches(&self, from: usize, count: usize, times: f32, part: Rect, reaches: Option<&[Rect]>, text: &mut Text) -> Vec<u32> {
+        let len = (part.w.max(0) * part.h.max(0)) as usize;
+        if len == 0 {
+            return Vec::new();
         }
-        // A frame on a board is on the board's paper, with none of its own.
-        match if self.area.is_some() { Fill::None } else { self.background } {
-            Fill::None => {}
-            Fill::Color(color) => out.iter_mut().for_each(|pixel| *pixel = 0xFF00_0000 | color),
-            Fill::Backdrop(which) => out.par_chunks_mut(part.w as usize).enumerate().for_each(|(y, row)| {
-                let y = y + part.y as usize;
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    let x = x + part.x as usize;
-                    let noise = ((x * 7 + y * 13) % 16) as f32 / 16.0;
-                    *pixel = 0xFF00_0000 | frame::shade(which, (x as f32 + 0.5) / wide, (y as f32 + 0.5) / high, noise);
-                }
-            }),
-            Fill::Gradient(from, to, angle) => out.par_chunks_mut(part.w as usize).enumerate().for_each(|(y, row)| {
-                let y = y + part.y as usize;
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    let x = x + part.x as usize;
-                    *pixel = 0xFF00_0000 | gradient(from, to, angle, (x as f32 + 0.5, y as f32 + 0.5), (wide, high), (x * 7 + y * 13) % 16);
-                }
-            }),
-            Fill::Radial(from, to) => out.par_chunks_mut(part.w as usize).enumerate().for_each(|(y, row)| {
-                let y = y + part.y as usize;
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    let x = x + part.x as usize;
-                    let noise = (((x * 7 + y * 13) % 16) as f32 / 16.0 - 0.5) / 255.0;
-                    let along = shapes::along_gradient(x as f32 + 0.5 - wide / 2.0, y as f32 + 0.5 - high / 2.0, wide, high, 0.0, true);
-                    *pixel = 0xFF00_0000 | shapes::between(from, to, along + noise);
-                }
-            }),
-        }
-        // A stack's fill under the first of what is in it.
+        let bg = if self.area.is_some() { Fill::None } else { self.background };
+        let known_opaque = !matches!(bg, Fill::None);
+        let mut out = if known_opaque {
+            let mut buf: Vec<u32> = Vec::with_capacity(len);
+            self.fill_bg_uninit(&mut buf.spare_capacity_mut()[..len], bg, times, part);
+            // SAFETY: `fill_bg_uninit` initializes every element of `spare_capacity_mut()[..len]`.
+            unsafe { buf.set_len(len); }
+            buf
+        } else {
+            vec![0u32; len]
+        };
         let firsts = stacks::fill_firsts(self);
-        // In the Diagram look, which boxes are sections, holding others.
         let sections = match self.board {
             Some((board::look::DIAGRAM, ..)) => board::look::sections(&self.layers),
             _ => Vec::new(),
         };
+        self.render_layers_into(&mut out, from, count, times, part, reaches, known_opaque, &firsts, &sections, text);
+        out
+    }
+
+    fn fill_bg_uninit(&self, out: &mut [std::mem::MaybeUninit<u32>], bg: Fill, times: f32, part: Rect) {
+        let (wide, high) = (((self.width as f32 * times).round() as i32).max(1) as f32, ((self.height as f32 * times).round() as i32).max(1) as f32);
+        match bg {
+            Fill::None => {
+                if out.len() >= 1 << 16 {
+                    out.par_chunks_mut(1 << 16).for_each(|chunk| chunk.fill(std::mem::MaybeUninit::new(0)));
+                } else {
+                    out.fill(std::mem::MaybeUninit::new(0));
+                }
+            }
+            Fill::Color(color) => {
+                let pixel = std::mem::MaybeUninit::new(0xFF00_0000 | color);
+                if out.len() >= 1 << 16 {
+                    out.par_chunks_mut(1 << 16).for_each(|chunk| chunk.fill(pixel));
+                } else {
+                    out.fill(pixel);
+                }
+            }
+            Fill::Backdrop(which) => {
+                let prepared = frame::PreparedBackdrop::new(which);
+                let (inv_w, inv_h) = (1.0 / wide, 1.0 / high);
+                out.par_chunks_mut(part.w as usize).enumerate().for_each(|(y, row)| {
+                    let y = y + part.y as usize;
+                    let down = (y as f32 + 0.5) * inv_h;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let x = x + part.x as usize;
+                        let noise = ((x * 7 + y * 13) & 15) as f32 * (1.0 / 16.0);
+                        pixel.write(0xFF00_0000 | prepared.shade((x as f32 + 0.5) * inv_w, down, noise));
+                    }
+                });
+            }
+            Fill::Gradient(from, to, angle) => {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let inv_len = 1.0 / ((wide * sin).abs() + (high * cos).abs()).max(1.0);
+                let (hw, hh) = (wide * 0.5, high * 0.5);
+                let (r0, g0, b0) = ((from >> 16 & 0xFF) as f32, (from >> 8 & 0xFF) as f32, (from & 0xFF) as f32);
+                let (dr, dg, db) = ((to >> 16 & 0xFF) as f32 - r0, (to >> 8 & 0xFF) as f32 - g0, (to & 0xFF) as f32 - b0);
+                out.par_chunks_mut(part.w as usize).enumerate().for_each(|(y, row)| {
+                    let y = y + part.y as usize;
+                    let y_term = -(y as f32 + 0.5 - hh) * cos * inv_len + 0.5;
+                    let x_step = sin * inv_len;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let x = x + part.x as usize;
+                        let noise = (((x * 7 + y * 13) & 15) as f32 * (1.0 / 16.0) - 0.5) * (1.0 / 255.0);
+                        let along = ((x as f32 + 0.5 - hw) * x_step + y_term + noise).clamp(0.0, 1.0);
+                        let r = ((r0 + dr * along).round() as u32).min(255);
+                        let g = ((g0 + dg * along).round() as u32).min(255);
+                        let b = ((b0 + db * along).round() as u32).min(255);
+                        pixel.write(0xFF00_0000 | r << 16 | g << 8 | b);
+                    }
+                });
+            }
+            Fill::Radial(from, to) => {
+                let (hw, hh) = (wide * 0.5, high * 0.5);
+                let (inv_hw, inv_hh) = (1.0 / hw.max(0.5), 1.0 / hh.max(0.5));
+                let (r0, g0, b0) = ((from >> 16 & 0xFF) as f32, (from >> 8 & 0xFF) as f32, (from & 0xFF) as f32);
+                let (dr, dg, db) = ((to >> 16 & 0xFF) as f32 - r0, (to >> 8 & 0xFF) as f32 - g0, (to & 0xFF) as f32 - b0);
+                out.par_chunks_mut(part.w as usize).enumerate().for_each(|(y, row)| {
+                    let y = y + part.y as usize;
+                    let ny = (y as f32 + 0.5 - hh) * inv_hh;
+                    let ny2 = ny * ny;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let x = x + part.x as usize;
+                        let nx = (x as f32 + 0.5 - hw) * inv_hw;
+                        let noise = (((x * 7 + y * 13) & 15) as f32 * (1.0 / 16.0) - 0.5) * (1.0 / 255.0);
+                        let along = ((nx * nx + ny2).sqrt() + noise).clamp(0.0, 1.0);
+                        let r = ((r0 + dr * along).round() as u32).min(255);
+                        let g = ((g0 + dg * along).round() as u32).min(255);
+                        let b = ((b0 + db * along).round() as u32).min(255);
+                        pixel.write(0xFF00_0000 | r << 16 | g << 8 | b);
+                    }
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layers_into(
+        &self,
+        out: &mut [u32],
+        from: usize,
+        count: usize,
+        times: f32,
+        part: Rect,
+        reaches: Option<&[Rect]>,
+        known_opaque: bool,
+        firsts: &[(u32, u32)],
+        sections: &[bool],
+        text: &mut Text,
+    ) {
+        let paper = match (self.board, self.background) {
+            (Some((look, ground, true)), Fill::None) => Some(board::look::paper_of(look, ground).0),
+            _ => self.area,
+        };
+        let mut scratch_before: Vec<u32> = Vec::new();
+        let mut mask_jobs: Vec<shapes::PureMaskJob> = Vec::new();
+        let mut pending_labels: Vec<(Shape, Rect)> = Vec::new();
+        let mut shape_jobs: Vec<shapes::PureMaskJob> = Vec::new();
+        let clip_rect = Rect::new(0, 0, part.w, part.h);
+        let flush_all = |jobs: &mut Vec<shapes::PureMaskJob>, labels: &mut Vec<(Shape, Rect)>, out: &mut [u32], text: &mut Text, scratch: &mut Vec<u32>| {
+            if !jobs.is_empty() {
+                let masks: Vec<(canvas::Mask, u32, u32, bool)> = if jobs.len() >= 2 {
+                    jobs.par_iter().map(shapes::PureMaskJob::run).collect()
+                } else {
+                    jobs.iter().map(shapes::PureMaskJob::run).collect()
+                };
+                jobs.clear();
+                composite_masks_parallel(out, part.w, part.h, &masks, paper, known_opaque);
+            }
+            if !labels.is_empty() {
+                for (shape, place) in labels.drain(..) {
+                    draw_label_on_with(out, part.w, part.h, &shape, place, text, paper, known_opaque, scratch);
+                }
+            }
+        };
         let count = count.min(self.layers.len());
+        let (px0, py0, px1, py1) = (part.x as f32, part.y as f32, part.right() as f32, part.bottom() as f32);
         for (index, layer) in self.layers.iter().enumerate().take(count).skip(from.min(count)).filter(|(_, layer)| !layer.hidden) {
-            if !firsts.is_empty() {
-                stacks::draw_fills(&self.stacks, stacks::layer_id(layer), &firsts, &mut out, part, times);
+            let has_stack_fill = !firsts.is_empty() && firsts.iter().any(|(_, id)| *id == stacks::layer_id(layer));
+            if has_stack_fill {
+                flush_all(&mut mask_jobs, &mut pending_labels, out, text, &mut scratch_before);
+                stacks::draw_fills(&self.stacks, stacks::layer_id(layer), firsts, out, part, times);
+            }
+            if let Some(reaches) = reaches {
+                if let Some(&reach) = reaches.get(index) {
+                    if !reach.intersects(part) {
+                        continue;
+                    }
+                }
             }
             match &layer.kind {
-                Kind::Picture(picture) => draw_picture(&mut out, part, picture, times, text),
-                Kind::Shape(shape) if effects::changes_beneath(shape.tool) => self.change_beneath_at_most(index, &mut out, part, times, text),
+                Kind::Picture(picture) => {
+                    flush_all(&mut mask_jobs, &mut pending_labels, out, text, &mut scratch_before);
+                    draw_picture(out, part, picture, times, text);
+                }
+                Kind::Shape(shape) if effects::changes_beneath(shape.tool) => {
+                    flush_all(&mut mask_jobs, &mut pending_labels, out, text, &mut scratch_before);
+                    self.change_beneath_at_most(index, out, part, times, text);
+                }
                 Kind::Shape(shape) => {
+                    // Conservative quick cull before cloning/scaling off-part shapes.
+                    if reaches.is_none() && shape.shadow.is_none() && !shape.points.is_empty() {
+                        if !matches!(shape.tool, Tool::Text | Tool::Badge) && shape.text.is_empty() && !shape.has_form() && shape.stamps.is_empty() {
+                            let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                            for &(x, y) in &shape.points {
+                                let (sx, sy) = (x * times, y * times);
+                                min_x = min_x.min(sx);
+                                min_y = min_y.min(sy);
+                                max_x = max_x.max(sx);
+                                max_y = max_y.max(sy);
+                            }
+                            let extra = if shape.angle != 0.0 { (max_x - min_x).max(max_y - min_y) } else { 0.0 };
+                            let pad = (shape.stroke * times * 6.0 + 48.0 * times).max(48.0) + extra;
+                            if max_x + pad < px0 || min_x - pad > px1 || max_y + pad < py0 || min_y - pad > py1 {
+                                continue;
+                            }
+                        } else if shape.tool == Tool::Text && shape.angle == 0.0 {
+                            let ox = shape.points[0].0 * times;
+                            let oy = shape.points[0].1 * times;
+                            let lh = ((shape.font_px as f32 * times).round().max(1.0)) * 2.5 + 32.0;
+                            let lines = (shape.text.bytes().filter(|&b| b == b'\n').count() + 1) as f32;
+                            if oy - lh > py1 || oy + lines * lh + 32.0 < py0 || ox - lh > px1 {
+                                continue;
+                            }
+                        }
+                    }
                     let mut shape = if times == 1.0 { shape.clone() } else { scaled(shape, times) };
                     shape.section = sections.get(index).copied().unwrap_or(false);
                     if let Some((look, ground, _)) = self.board {
@@ -814,16 +994,45 @@ impl Doc {
                     if (part.x, part.y) != (0, 0) {
                         shape.translate(-part.x as f32, -part.y as f32);
                     }
-                    // On a board's paper, which is under what is drawn.
-                    let paper = match (self.board, self.background) {
-                        (Some((look, ground, true)), Fill::None) => Some(board::look::paper_of(look, ground).0),
-                        _ => self.area,
-                    };
-                    draw_shape_on(&mut out, part.w, part.h, &shape, text, paper);
+                    if shape.is_pure_mask_body() {
+                        shape_jobs.clear();
+                        shape.push_pure_mask_jobs(clip_rect, &mut shape_jobs);
+                        if !pending_labels.is_empty() && shape_jobs.iter().any(|job| {
+                            let jb = job.bounds();
+                            pending_labels.iter().any(|(_, lb)| lb.intersects(jb))
+                        }) {
+                            flush_all(&mut mask_jobs, &mut pending_labels, out, text, &mut scratch_before);
+                        }
+                        mask_jobs.append(&mut shape_jobs);
+                        if shape.has_label() {
+                            let lb = shape.label_draw_bounds(text).intersect(clip_rect);
+                            if !lb.is_empty() {
+                                pending_labels.push((shape, lb));
+                            }
+                        }
+                    } else {
+                        // Only flush queued pure-mask jobs / pending labels if this shape's drawn area
+                        // actually overlaps any queued item; if disjoint, drawing it now produces
+                        // identical pixels and preserves exact painter's order.
+                        if !mask_jobs.is_empty() || !pending_labels.is_empty() {
+                            let place = if shape.shadow.is_some() {
+                                clip_rect
+                            } else {
+                                shape.bounds(text).inflate((shape.stroke * 3.0) as i32 + 8).intersect(clip_rect)
+                            };
+                            if !place.is_empty()
+                                && (mask_jobs.iter().any(|job| job.bounds().intersects(place))
+                                    || pending_labels.iter().any(|(_, lb)| lb.intersects(place)))
+                            {
+                                flush_all(&mut mask_jobs, &mut pending_labels, out, text, &mut scratch_before);
+                            }
+                        }
+                        draw_shape_on_with(out, part.w, part.h, &shape, text, paper, known_opaque, &mut scratch_before);
+                    }
                 }
             }
         }
-        out
+        flush_all(&mut mask_jobs, &mut pending_labels, out, text, &mut scratch_before);
     }
 
     /// The frame as a file of its own: one page with it on it.
@@ -1029,9 +1238,12 @@ fn one_line(name: &str) -> String {
 /// line saying how long it is, once however many times it is used.
 pub fn write_pages(pages: &[Page]) -> Vec<u8> {
     let (lines, images) = file_lines(pages);
-    let mut bytes = lines.into_bytes();
+    let extra: usize = images.iter().map(|img| img.png.len() + 24).sum();
+    let mut bytes = Vec::with_capacity(lines.len() + extra);
+    bytes.extend_from_slice(lines.as_bytes());
     for image in images {
-        bytes.extend_from_slice(format!("image {}\n", image.png.len()).as_bytes());
+        use std::io::Write;
+        let _ = writeln!(bytes, "image {}", image.png.len());
         bytes.extend_from_slice(&image.png);
         bytes.push(b'\n');
     }
@@ -1331,6 +1543,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// has it: along a line through its middle the way the angle says, long
 /// enough that its ends just reach the far corners. A little noise keeps
 /// a wide one from showing bands.
+#[allow(dead_code)]
 pub fn gradient(from: u32, to: u32, angle: f32, (x, y): (f32, f32), (wide, high): (f32, f32), noise: usize) -> u32 {
     let (sin, cos) = angle.to_radians().sin_cos();
     let length = (wide * sin).abs() + (high * cos).abs();
@@ -1345,6 +1558,7 @@ pub fn gradient(from: u32, to: u32, angle: f32, (x, y): (f32, f32), (wide, high)
 
 /// A color over another, each with how opaque it is in its top byte, by
 /// how much of the one on top there is, out of 1.
+#[inline(always)]
 fn over(under: u32, color: u32, amount: f32) -> u32 {
     let amount = amount.clamp(0.0, 1.0);
     if amount <= 0.0 {
@@ -1355,16 +1569,27 @@ fn over(under: u32, color: u32, amount: f32) -> u32 {
     if amount >= 1.0 {
         return 0xFF00_0000 | color & 0xFF_FFFF;
     }
-    let (under_a, top_a) = ((under >> 24) as f32 / 255.0, amount);
-    let out_a = top_a + under_a * (1.0 - top_a);
+    let under_a8 = under >> 24;
+    if under_a8 == 255 {
+        let a = (amount * 256.0 + 0.5) as u32;
+        return 0xFF00_0000 | canvas::mix(under, color, a.min(256));
+    }
+    if under_a8 == 0 {
+        return ((amount * 255.0).round() as u32) << 24 | (color & 0xFF_FFFF);
+    }
+    let (under_a, top_a) = (under_a8 as f32 * (1.0 / 255.0), amount);
+    let inv_top = 1.0 - top_a;
+    let out_a = top_a + under_a * inv_top;
     if out_a <= 0.0 {
         return 0;
     }
-    let part = |shift: u32| {
-        let (u, c) = ((under >> shift & 0xFF) as f32, (color >> shift & 0xFF) as f32);
-        ((c * top_a + u * under_a * (1.0 - top_a)) / out_a).round().clamp(0.0, 255.0) as u32
-    };
-    ((out_a * 255.0).round() as u32) << 24 | part(16) << 8 << 8 | part(8) << 8 | part(0)
+    let inv_out = 1.0 / out_a;
+    let u_w = under_a * inv_top * inv_out;
+    let c_w = top_a * inv_out;
+    let r = (((color >> 16 & 0xFF) as f32 * c_w + (under >> 16 & 0xFF) as f32 * u_w).round() as u32).min(255);
+    let g = (((color >> 8 & 0xFF) as f32 * c_w + (under >> 8 & 0xFF) as f32 * u_w).round() as u32).min(255);
+    let b = (((color & 0xFF) as f32 * c_w + (under & 0xFF) as f32 * u_w).round() as u32).min(255);
+    ((out_a * 255.0).round() as u32) << 24 | r << 16 | g << 8 | b
 }
 
 /// A picture drawn onto the artboard at `times` its size: as it was drawn
@@ -1472,23 +1697,156 @@ fn paint_picture(out: &mut [u32], part: Rect, picture: &Picture, times: f32, tex
         let (dx, dy) = (x - picture.cx, y - picture.cy);
         (dx * cos - dy * sin, dx * sin + dy * cos)
     };
+    let unrotated = picture.angle == 0.0;
+    let sharp_corners = radii == [0.0; 4];
+    let inv_pw = 1.0 / picture.w;
+    let inv_ph_bar = 1.0 / (picture.h - bar).max(1e-6);
+    let lw_u = lw as usize;
+    let lw_max = lw - 1;
+    let lh_max = lh - 1;
+
+    // Fast path: unrotated, unrounded, no bar, no shadow, opaque, unadjusted picture.
+    if unrotated && sharp_corners && layers.is_empty() && bar == 0.0 && !adjusted && picture.opacity >= 256 {
+        let fx_scale = cw * ratio_x * inv_pw;
+        let fy_scale = ch * ratio_y * inv_ph_bar;
+        let flip_x = picture.flip.0;
+        let flip_y = picture.flip.1;
+        let x_in_l = ((picture.cx - hw + 0.5).ceil() as i32).clamp(area.x, area.right());
+        let x_in_r = ((picture.cx + hw - 0.5).floor() as i32).clamp(x_in_l, area.right());
+        out[(area.y * wide) as usize..(area.bottom() * wide) as usize].par_chunks_mut(wide as usize).enumerate().for_each(|(row, line)| {
+            let y = area.y + row as i32;
+            let ly = y as f32 + 0.5 - picture.cy;
+            let dy_out = ly.abs() - hh;
+            if dy_out >= 0.5 {
+                return;
+            }
+            let row_cov = (0.5 - dy_out).clamp(0.0, 1.0);
+            let mut v = (ly + hh) * inv_ph_bar;
+            if flip_y {
+                v = 1.0 - v;
+            }
+            let fy = (cy + v * ch) * ratio_y - 0.5;
+            let (y0, y1, fy_w) = if hard {
+                let yi = (fy + 0.5).floor().clamp(0.0, lh_max as f32) as i32;
+                (yi, yi, 0u32)
+            } else {
+                let y0 = fy.floor().clamp(0.0, lh_max as f32) as i32;
+                let y1 = (y0 + 1).min(lh_max);
+                let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+                (y0, y1, (ty * 256.0 + 0.5) as u32)
+            };
+            let src0 = &pixels[y0 as usize * lw_u..y0 as usize * lw_u + lw_u];
+            let src1 = &pixels[y1 as usize * lw_u..y1 as usize * lw_u + lw_u];
+            let sample_at = |x: i32| -> u32 {
+                let lx = x as f32 + 0.5 - picture.cx;
+                let mut u = (lx + hw) * inv_pw;
+                if flip_x {
+                    u = 1.0 - u;
+                }
+                let fx = (cx + u * cw) * ratio_x - 0.5;
+                if hard {
+                    let xi = (fx + 0.5).floor().clamp(0.0, lw_max as f32) as usize;
+                    src0[xi]
+                } else {
+                    sample_rows(src0, src1, lw_max, fx, fy_w)
+                }
+            };
+            // Fast solid interior span (cover == 1.0).
+            if row_cov >= 1.0 && x_in_l < x_in_r {
+                let u_start = if flip_x { 1.0 - (x_in_l as f32 + 0.5 - picture.cx + hw) * inv_pw } else { (x_in_l as f32 + 0.5 - picture.cx + hw) * inv_pw };
+                let mut fx = (cx + u_start * cw) * ratio_x - 0.5;
+                let fx_step = if flip_x { -fx_scale } else { fx_scale };
+                if hard {
+                    for pixel in &mut line[x_in_l as usize..x_in_r as usize] {
+                        let xi = (fx + 0.5).floor().clamp(0.0, lw_max as f32) as usize;
+                        let color = src0[xi];
+                        let a = color >> 24;
+                        if a == 255 {
+                            *pixel = color;
+                        } else if a > 0 {
+                            *pixel = over(*pixel, color & 0xFF_FFFF, a as f32 * (1.0 / 255.0));
+                        }
+                        fx += fx_step;
+                    }
+                } else {
+                    for pixel in &mut line[x_in_l as usize..x_in_r as usize] {
+                        let color = sample_rows(src0, src1, lw_max, fx, fy_w);
+                        let a = color >> 24;
+                        if a == 255 {
+                            *pixel = color;
+                        } else if a > 0 {
+                            *pixel = over(*pixel, color & 0xFF_FFFF, a as f32 * (1.0 / 255.0));
+                        }
+                        fx += fx_step;
+                    }
+                }
+                for x in (area.x..x_in_l).chain(x_in_r..area.right()) {
+                    let lx = x as f32 + 0.5 - picture.cx;
+                    let inside = (lx.abs() - hw).max(dy_out);
+                    let cover = (0.5 - inside).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        let color = sample_at(x);
+                        line[x as usize] = over(line[x as usize], color & 0xFF_FFFF, cover * (color >> 24) as f32 * (1.0 / 255.0));
+                    }
+                }
+            } else {
+                for x in area.x..area.right() {
+                    let lx = x as f32 + 0.5 - picture.cx;
+                    let inside = (lx.abs() - hw).max(dy_out);
+                    let cover = (0.5 - inside).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        let color = sample_at(x);
+                        line[x as usize] = over(line[x as usize], color & 0xFF_FFFF, cover * (color >> 24) as f32 * (1.0 / 255.0));
+                    }
+                }
+            }
+        });
+        let _ = fy_scale;
+        return;
+    }
+
+    struct PicShadow {
+        dx: f32,
+        dy: f32,
+        grow: f32,
+        wh: f32,
+        hh: f32,
+        deviation: f32,
+        inv_dev_s2: f32,
+        reach_cut: f32,
+        color: u32,
+        alpha_scale: f32,
+    }
+    let pre_shadows: Vec<PicShadow> = layers.iter().rev().map(|layer| {
+        let grow = f32::from(layer.spread) * lift;
+        let deviation = f32::from(layer.blur.max(0)) * lift * 0.5;
+        PicShadow {
+            dx: f32::from(layer.x) * lift,
+            dy: f32::from(layer.y) * lift,
+            grow,
+            wh: (hw + grow).max(0.0),
+            hh: (hh + grow).max(0.0),
+            deviation,
+            inv_dev_s2: if deviation >= 0.5 { 1.0 / (deviation * std::f32::consts::SQRT_2) } else { 0.0 },
+            reach_cut: 4.0 * deviation * std::f32::consts::SQRT_2,
+            color: layer.color & 0xFF_FFFF,
+            alpha_scale: (layer.color >> 24) as f32 * (1.0 / 255.0) * opacity,
+        }
+    }).collect();
+
     out[(area.y * wide) as usize..(area.bottom() * wide) as usize].par_chunks_mut(wide as usize).enumerate().for_each(|(row, line)| {
         let y = area.y + row as i32;
+        let yf = y as f32 + 0.5;
         for x in area.x..area.right() {
-            let point = (x as f32 + 0.5, y as f32 + 0.5);
-            let mut pixel = line[x as usize];
-            for layer in layers.iter().rev() {
-                let shifted = (point.0 - f32::from(layer.x) * lift, point.1 - f32::from(layer.y) * lift);
-                let (sx, sy) = local(shifted);
-                let grow = f32::from(layer.spread) * lift;
-                let away = frame::round_box(sx, sy, (hw + grow).max(0.0), (hh + grow).max(0.0), (shapes::corner_of(sx, sy, radii) + grow).max(0.0));
-                let deviation = f32::from(layer.blur.max(0)) * lift / 2.0;
-                let near = if deviation < 0.5 { (0.5 - away).clamp(0.0, 1.0) } else { 0.5 * (1.0 - frame::erf(away / (deviation * std::f32::consts::SQRT_2))) };
-                pixel = over(pixel, layer.color & 0xFF_FFFF, near * (layer.color >> 24) as f32 / 255.0 * opacity);
-            }
-            let (lx, ly) = local(point);
+            let point = (x as f32 + 0.5, yf);
+            let (lx, ly) = if unrotated { (point.0 - picture.cx, point.1 - picture.cy) } else { local(point) };
             let inside = frame::round_box(lx, ly, hw, hh, shapes::corner_of(lx, ly, radii));
             let cover = (0.5 - inside).clamp(0.0, 1.0);
+
+            // Sample top pixel early: if it is 100% opaque (cover==1, opacity==1, alpha==255),
+            // skip all shadow evaluations underneath it!
+            let mut top_color = 0u32;
+            let mut top_alpha = 0.0f32;
             if cover > 0.0 {
                 if ly + hh < bar {
                     let color = match &bar_drawn {
@@ -1496,10 +1854,10 @@ fn paint_picture(out: &mut [u32], part: Rect, picture: &Picture, times: f32, tex
                         Some((place, fine, drawn)) => sample(drawn, place.w, place.h, (lx + hw) * fine - 0.5, (ly + hh) * fine - 0.5),
                         None => 0xFF00_0000,
                     };
-                    pixel = over(pixel, color & 0xFF_FFFF, cover * opacity);
+                    top_color = color & 0xFF_FFFF;
+                    top_alpha = cover * opacity;
                 } else {
-                    // Where in the picture's own pixels, flipped if it is.
-                    let (mut u, mut v) = ((lx + hw) / picture.w, (ly + hh - bar) / (picture.h - bar));
+                    let (mut u, mut v) = ((lx + hw) * inv_pw, (ly + hh - bar) * inv_ph_bar);
                     if picture.flip.0 {
                         u = 1.0 - u;
                     }
@@ -1508,14 +1866,44 @@ fn paint_picture(out: &mut [u32], part: Rect, picture: &Picture, times: f32, tex
                     }
                     let (fx, fy) = ((cx + u * cw) * ratio_x - 0.5, (cy + v * ch) * ratio_y - 0.5);
                     let mut color = match hard {
-                        true => pixels[((fy + 0.5).floor().clamp(0.0, (lh - 1) as f32) as i32 * lw + (fx + 0.5).floor().clamp(0.0, (lw - 1) as f32) as i32) as usize],
+                        true => pixels[((fy + 0.5).floor().clamp(0.0, lh_max as f32) as i32 * lw + (fx + 0.5).floor().clamp(0.0, lw_max as f32) as i32) as usize],
                         false => sample(pixels, lw, lh, fx, fy),
                     };
                     if adjusted {
                         color = adjust(color, picture.adjust);
                     }
-                    pixel = over(pixel, color & 0xFF_FFFF, cover * (color >> 24) as f32 / 255.0 * opacity);
+                    top_color = color & 0xFF_FFFF;
+                    top_alpha = cover * (color >> 24) as f32 * (1.0 / 255.0) * opacity;
                 }
+                if top_alpha >= 1.0 {
+                    line[x as usize] = 0xFF00_0000 | top_color;
+                    continue;
+                }
+            }
+
+            let mut pixel = line[x as usize];
+            for s in &pre_shadows {
+                let (sx, sy) = if unrotated {
+                    (point.0 - s.dx - picture.cx, point.1 - s.dy - picture.cy)
+                } else {
+                    local((point.0 - s.dx, point.1 - s.dy))
+                };
+                let away = frame::round_box(sx, sy, s.wh, s.hh, (shapes::corner_of(sx, sy, radii) + s.grow).max(0.0));
+                let near = if s.deviation < 0.5 {
+                    (0.5 - away).clamp(0.0, 1.0)
+                } else if away >= s.reach_cut {
+                    0.0
+                } else if away <= -s.reach_cut {
+                    1.0
+                } else {
+                    0.5 * (1.0 - frame::erf(away * s.inv_dev_s2))
+                };
+                if near > 0.0 {
+                    pixel = over(pixel, s.color, near * s.alpha_scale);
+                }
+            }
+            if top_alpha > 0.0 {
+                pixel = over(pixel, top_color, top_alpha);
             }
             line[x as usize] = pixel;
         }
@@ -1538,35 +1926,280 @@ fn adjust(color: u32, [exposure, contrast, saturation]: [f32; 3]) -> u32 {
     (color & 0xFF00_0000) | back(r) << 16 | back(g) << 8 | back(b)
 }
 
+/// Fixed-point 4-channel blend of two ARGB pixels by `f` in `0..=256`.
+#[inline(always)]
+fn lerp_argb(a: u32, b: u32, f: u32) -> u32 {
+    let inv = 256 - f;
+    let rb = (((a & 0x00FF_00FF) * inv + (b & 0x00FF_00FF) * f + 0x0080_0080) >> 8) & 0x00FF_00FF;
+    let ag = (((a >> 8) & 0x00FF_00FF) * inv + ((b >> 8) & 0x00FF_00FF) * f + 0x0080_0080) & 0xFF00_FF00;
+    rb | ag
+}
+
+/// Bilinear sample from two pre-sliced rows at fractional `fx` and fixed-point `fy_w` (`0..=256`).
+#[inline(always)]
+fn sample_rows(row0: &[u32], row1: &[u32], width_max: i32, fx: f32, fy_w: u32) -> u32 {
+    let x0 = fx.floor().clamp(0.0, width_max as f32) as i32;
+    let x1 = (x0 + 1).min(width_max) as usize;
+    let x0u = x0 as usize;
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let fx_w = (tx * 256.0 + 0.5) as u32;
+    let top = lerp_argb(row0[x0u], row0[x1], fx_w);
+    let bottom = lerp_argb(row1[x0u], row1[x1], fx_w);
+    lerp_argb(top, bottom, fy_w)
+}
+
 /// A picture's color between its pixels, from the four nearest.
+#[inline(always)]
 fn sample(pixels: &[u32], width: i32, height: i32, x: f32, y: f32) -> u32 {
     let (x0, y0) = (x.floor().clamp(0.0, (width - 1) as f32) as i32, y.floor().clamp(0.0, (height - 1) as f32) as i32);
     let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
     let (tx, ty) = ((x - x0 as f32).clamp(0.0, 1.0), (y - y0 as f32).clamp(0.0, 1.0));
-    let at = |x: i32, y: i32| pixels[(y * width + x) as usize];
-    let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    let mut out = 0;
-    for shift in [24, 16, 8, 0] {
-        let part = |pixel: u32| (pixel >> shift & 0xFF) as f32;
-        let top = part(a) * (1.0 - tx) + part(b) * tx;
-        let bottom = part(c) * (1.0 - tx) + part(d) * tx;
-        out |= ((top * (1.0 - ty) + bottom * ty).round() as u32).min(255) << shift;
+    let (fx_w, fy_w) = ((tx * 256.0 + 0.5) as u32, (ty * 256.0 + 0.5) as u32);
+    let r0 = (y0 * width) as usize;
+    let r1 = (y1 * width) as usize;
+    let top = lerp_argb(pixels[r0 + x0 as usize], pixels[r0 + x1 as usize], fx_w);
+    let bottom = lerp_argb(pixels[r1 + x0 as usize], pixels[r1 + x1 as usize], fx_w);
+    lerp_argb(top, bottom, fy_w)
+}
+
+/// Composites a batch of `(Mask, color, amount, multiply)` layers onto `out`
+/// in exact painter's order, splitting `out` into disjoint horizontal strips
+/// across all cores.
+fn composite_masks_parallel(out: &mut [u32], wide: i32, high: i32, masks: &[(canvas::Mask, u32, u32, bool)], under: Option<u32>, known_opaque: bool) {
+    let w = wide as usize;
+    let h = high as usize;
+    if w == 0 || h == 0 || masks.is_empty() {
+        return;
     }
-    out
+    let strip_h = (h / 16).max(32).min(h);
+    let opaque_fast = known_opaque && under.is_none();
+    let paper_rgb = under.map(|p| p & 0xFF_FFFF);
+    let composite_strip = |(strip_idx, strip): (usize, &mut [u32])| {
+        let y0 = (strip_idx * strip_h) as i32;
+        let rows_in_strip = (strip.len() / w) as i32;
+        let strip_rect = Rect::new(0, y0, wide, rows_in_strip);
+        for (mask, color, amount, multiply) in masks {
+            let part = mask.bounds.intersect(strip_rect);
+            let amount = (*amount).min(256);
+            if part.is_empty() || amount == 0 {
+                continue;
+            }
+            let solid = *color & 0xFF_FFFF;
+            let across = mask.bounds.w as usize;
+            let left = part.x as usize;
+            let skip = (part.x - mask.bounds.x) as usize;
+            let span_w = part.w as usize;
+            let first_m = (part.y - mask.bounds.y) as usize;
+            let first_s = (part.y - y0) as usize;
+            for r in 0..part.h as usize {
+                let alpha = &mask.alpha[(first_m + r) * across + skip..][..span_w];
+                let row = &mut strip[(first_s + r) * w + left..][..span_w];
+                if *multiply {
+                    let times = |a: u32, b: u32| {
+                        let ch = |sh: u32| (((a >> sh & 0xFF) * (b >> sh & 0xFF) + 127) / 255) << sh;
+                        ch(16) | ch(8) | ch(0)
+                    };
+                    for (pixel, &cover) in row.iter_mut().zip(alpha) {
+                        if cover > 0 {
+                            let a = ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8;
+                            if opaque_fast {
+                                *pixel = 0xFF00_0000 | canvas::mix(*pixel, times(*pixel, solid), a);
+                            } else {
+                                let was = *pixel;
+                                let base = match paper_rgb {
+                                    Some(p) if was >> 24 == 0 => p,
+                                    _ => was & 0xFF_FFFF,
+                                };
+                                let next = canvas::mix(base, times(base, solid), a);
+                                if next != base {
+                                    *pixel = 0xFF00_0000 | next;
+                                }
+                            }
+                        }
+                    }
+                } else if opaque_fast && amount == 256 {
+                    let solid_opaque = 0xFF00_0000 | solid;
+                    let mut i = 0;
+                    while i + 8 <= span_w {
+                        let word = u64::from_ne_bytes(alpha[i..i + 8].try_into().unwrap());
+                        if word == 0 {
+                            i += 8;
+                            continue;
+                        }
+                        if word == u64::MAX {
+                            row[i..i + 8].fill(solid_opaque);
+                            i += 8;
+                            continue;
+                        }
+                        for j in 0..8 {
+                            let cover = alpha[i + j];
+                            if cover == 255 {
+                                row[i + j] = solid_opaque;
+                            } else if cover > 0 {
+                                row[i + j] = 0xFF00_0000 | canvas::mix(row[i + j], solid, u32::from(cover) + u32::from(cover >> 7));
+                            }
+                        }
+                        i += 8;
+                    }
+                    while i < span_w {
+                        let cover = alpha[i];
+                        if cover == 255 {
+                            row[i] = solid_opaque;
+                        } else if cover > 0 {
+                            row[i] = 0xFF00_0000 | canvas::mix(row[i], solid, u32::from(cover) + u32::from(cover >> 7));
+                        }
+                        i += 1;
+                    }
+                } else if opaque_fast {
+                    let mut i = 0;
+                    while i + 8 <= span_w {
+                        let word = u64::from_ne_bytes(alpha[i..i + 8].try_into().unwrap());
+                        if word == 0 {
+                            i += 8;
+                            continue;
+                        }
+                        for j in 0..8 {
+                            let cover = alpha[i + j];
+                            if cover > 0 {
+                                let a = ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8;
+                                row[i + j] = 0xFF00_0000 | canvas::mix(row[i + j], solid, a);
+                            }
+                        }
+                        i += 8;
+                    }
+                    while i < span_w {
+                        let cover = alpha[i];
+                        if cover > 0 {
+                            let a = ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8;
+                            row[i] = 0xFF00_0000 | canvas::mix(row[i], solid, a);
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i + 8 <= span_w {
+                        let word = u64::from_ne_bytes(alpha[i..i + 8].try_into().unwrap());
+                        if word == 0 {
+                            i += 8;
+                            continue;
+                        }
+                        for j in 0..8 {
+                            let cover = alpha[i + j];
+                            if cover > 0 {
+                                let was = row[i + j];
+                                let base = match paper_rgb {
+                                    Some(p) if was >> 24 == 0 => p,
+                                    _ => was & 0xFF_FFFF,
+                                };
+                                let a = ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8;
+                                let next = canvas::mix(base, solid, a);
+                                if next != base {
+                                    row[i + j] = 0xFF00_0000 | next;
+                                }
+                            }
+                        }
+                        i += 8;
+                    }
+                    while i < span_w {
+                        let cover = alpha[i];
+                        if cover > 0 {
+                            let was = row[i];
+                            let base = match paper_rgb {
+                                Some(p) if was >> 24 == 0 => p,
+                                _ => was & 0xFF_FFFF,
+                            };
+                            let a = ((u32::from(cover) + u32::from(cover >> 7)) * amount) >> 8;
+                            let next = canvas::mix(base, solid, a);
+                            if next != base {
+                                row[i] = 0xFF00_0000 | next;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+    };
+    if w * h >= 1 << 16 && strip_h < h {
+        out.par_chunks_mut(strip_h * w).enumerate().for_each(composite_strip);
+    } else {
+        out.chunks_mut(strip_h * w).enumerate().for_each(composite_strip);
+    }
 }
 
 /// A shape drawn onto the artboard as the editor draws it: and what it
 /// covers made opaque, which the editor's drawing, on a screen, has no
 /// need to say.
 fn draw_shape(out: &mut [u32], wide: i32, high: i32, shape: &Shape, text: &mut Text) {
-    draw_shape_on(out, wide, high, shape, text, None);
+    let mut scratch = Vec::new();
+    draw_shape_on_with(out, wide, high, shape, text, None, false, &mut scratch);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label_on_with(out: &mut [u32], wide: i32, high: i32, shape: &Shape, place: Rect, text: &mut Text, under: Option<u32>, known_opaque: bool, before: &mut Vec<u32>) {
+    if place.is_empty() {
+        return;
+    }
+    let (from, to) = (place.x as usize, place.right() as usize);
+    let area_pixels = (place.w * place.h) as usize;
+    let many = area_pixels >= 1 << 17;
+    if known_opaque && under.is_none() {
+        shape.draw_label_only(&mut Canvas::new(out, wide, high), text);
+        let rows = &mut out[(place.y * wide) as usize..(place.bottom() * wide) as usize];
+        let fix = |line: &mut [u32]| {
+            for pixel in &mut line[from..to] {
+                *pixel |= 0xFF00_0000;
+            }
+        };
+        match many {
+            true => rows.par_chunks_exact_mut(wide as usize).for_each(fix),
+            false => rows.chunks_exact_mut(wide as usize).for_each(fix),
+        }
+        return;
+    }
+    before.clear();
+    before.reserve(area_pixels.saturating_sub(before.capacity()));
+    for line in out.chunks_exact(wide as usize).skip(place.y as usize).take(place.h as usize) {
+        before.extend_from_slice(&line[from..to]);
+    }
+    if let Some(paper) = under {
+        let paper_rgb = paper & 0xFF_FFFF;
+        let row = |line: &mut [u32]| {
+            for pixel in &mut line[from..to] {
+                if *pixel >> 24 == 0 {
+                    *pixel = paper_rgb;
+                }
+            }
+        };
+        let rows = &mut out[(place.y * wide) as usize..(place.bottom() * wide) as usize];
+        match many {
+            true => rows.par_chunks_exact_mut(wide as usize).for_each(row),
+            false => rows.chunks_exact_mut(wide as usize).for_each(row),
+        }
+    }
+    shape.draw_label_only(&mut Canvas::new(out, wide, high), text);
+    let row = |(line, was): (&mut [u32], &[u32])| {
+        for (pixel, &was) in line[from..to].iter_mut().zip(was) {
+            let laid = match under {
+                Some(paper) if was >> 24 == 0 => paper & 0xFF_FFFF,
+                _ => was & 0xFF_FFFF,
+            };
+            *pixel = if *pixel & 0xFF_FFFF != laid { 0xFF00_0000 | (*pixel & 0xFF_FFFF) } else { was };
+        }
+    };
+    let rows = &mut out[(place.y * wide) as usize..(place.bottom() * wide) as usize];
+    match many {
+        true => rows.par_chunks_exact_mut(wide as usize).zip(before.par_chunks_exact(place.w as usize)).for_each(row),
+        false => rows.chunks_exact_mut(wide as usize).zip(before.chunks_exact(place.w as usize)).for_each(row),
+    }
 }
 
 /// The same, over what will be under it where nothing is yet, when that
 /// is known: a board's paper, which the edges of its lines are blended
 /// with rather than with black, so that a line is no heavier on the
 /// screen than in an export.
-fn draw_shape_on(out: &mut [u32], wide: i32, high: i32, shape: &Shape, text: &mut Text, under: Option<u32>) {
+#[allow(clippy::too_many_arguments)]
+fn draw_shape_on_with(out: &mut [u32], wide: i32, high: i32, shape: &Shape, text: &mut Text, under: Option<u32>, known_opaque: bool, before: &mut Vec<u32>) {
     if let Some(drop) = shape.shadow {
         draw_shape_shadow(out, wide, high, shape, drop, text);
     }
@@ -1575,16 +2208,36 @@ fn draw_shape_on(out: &mut [u32], wide: i32, high: i32, shape: &Shape, text: &mu
         return;
     }
     let (from, to) = (place.x as usize, place.right() as usize);
-    let mut before: Vec<u32> = Vec::with_capacity((place.w * place.h) as usize);
+    let area_pixels = (place.w * place.h) as usize;
+    let many = area_pixels >= 1 << 17;
+    if known_opaque && under.is_none() {
+        // Every pixel in `out` already has alpha 255, so any untouched pixel
+        // stays opaque and any touched pixel becomes opaque: skip saving/comparing
+        // `before` completely and simply restore alpha 0xFF over `place`.
+        shape.draw(&mut Canvas::new(out, wide, high), text);
+        let rows = &mut out[(place.y * wide) as usize..(place.bottom() * wide) as usize];
+        let fix = |line: &mut [u32]| {
+            for pixel in &mut line[from..to] {
+                *pixel |= 0xFF00_0000;
+            }
+        };
+        match many {
+            true => rows.par_chunks_exact_mut(wide as usize).for_each(fix),
+            false => rows.chunks_exact_mut(wide as usize).for_each(fix),
+        }
+        return;
+    }
+    before.clear();
+    before.reserve(area_pixels.saturating_sub(before.capacity()));
     for line in out.chunks_exact(wide as usize).skip(place.y as usize).take(place.h as usize) {
         before.extend_from_slice(&line[from..to]);
     }
-    let many = before.len() >= 1 << 14;
     if let Some(paper) = under {
+        let paper_rgb = paper & 0xFF_FFFF;
         let row = |line: &mut [u32]| {
             for pixel in &mut line[from..to] {
                 if *pixel >> 24 == 0 {
-                    *pixel = paper & 0xFF_FFFF;
+                    *pixel = paper_rgb;
                 }
             }
         };
@@ -1698,23 +2351,71 @@ fn spread_cover(cover: &[f32], w: i32, h: i32, by: i32) -> Vec<f32> {
 /// Each value the average of those within a radius of it, across and
 /// then down: three times over, near enough a gaussian blur.
 fn box_blur(values: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    let pass = |from: &[f32], count: usize, stride: usize, lines: usize, step: usize| -> Vec<f32> {
-        let mut out = vec![0.0; from.len()];
-        let span = (2 * radius + 1) as f32;
-        for line in 0..lines {
-            let at = |i: isize| -> f32 {
-                if i < 0 || i as usize >= count { 0.0 } else { from[line * step + i as usize * stride] }
-            };
-            let mut sum: f32 = (-(radius as isize)..=radius as isize).map(at).sum();
-            for i in 0..count {
-                out[line * step + i * stride] = sum / span;
-                sum += at(i as isize + radius as isize + 1) - at(i as isize - radius as isize);
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let inv_span = 1.0 / (2 * radius + 1) as f32;
+    let mut across = vec![0.0f32; w * h];
+    let r = radius as isize;
+    let wi = w as isize;
+    let horiz = |(src, dst): (&[f32], &mut [f32])| {
+        let mut sum = 0.0f32;
+        for i in 0..=radius.min(w - 1) {
+            sum += src[i];
+        }
+        for i in 0..w {
+            dst[i] = sum * inv_span;
+            let add_idx = i as isize + r + 1;
+            let sub_idx = i as isize - r;
+            if add_idx < wi {
+                sum += src[add_idx as usize];
+            }
+            if sub_idx >= 0 {
+                sum -= src[sub_idx as usize];
             }
         }
-        out
     };
-    let across = pass(values, w, 1, h, w);
-    pass(&across, h, w, w, 1)
+    if w * h >= 1 << 15 {
+        across.par_chunks_exact_mut(w).zip(values.par_chunks_exact(w)).for_each(|(dst, src)| horiz((src, dst)));
+    } else {
+        across.chunks_exact_mut(w).zip(values.chunks_exact(w)).for_each(|(dst, src)| horiz((src, dst)));
+    }
+    // Cache-friendly row-by-row vertical pass.
+    let mut out = vec![0.0f32; w * h];
+    let mut col_sums = vec![0.0f32; w];
+    for y in 0..=radius.min(h - 1) {
+        let row = &across[y * w..(y + 1) * w];
+        for (s, &v) in col_sums.iter_mut().zip(row) {
+            *s += v;
+        }
+    }
+    let hi = h as isize;
+    for y in 0..h {
+        let dst = &mut out[y * w..(y + 1) * w];
+        for (d, &s) in dst.iter_mut().zip(&col_sums) {
+            *d = s * inv_span;
+        }
+        let add_y = y as isize + r + 1;
+        let sub_y = y as isize - r;
+        if add_y < hi && sub_y >= 0 {
+            let add_row = &across[add_y as usize * w..(add_y as usize + 1) * w];
+            let sub_row = &across[sub_y as usize * w..(sub_y as usize + 1) * w];
+            for ((s, &a), &b) in col_sums.iter_mut().zip(add_row).zip(sub_row) {
+                *s += a - b;
+            }
+        } else if add_y < hi {
+            let add_row = &across[add_y as usize * w..(add_y as usize + 1) * w];
+            for (s, &a) in col_sums.iter_mut().zip(add_row) {
+                *s += a;
+            }
+        } else if sub_y >= 0 {
+            let sub_row = &across[sub_y as usize * w..(sub_y as usize + 1) * w];
+            for (s, &b) in col_sums.iter_mut().zip(sub_row) {
+                *s -= b;
+            }
+        }
+    }
+    out
 }
 
 // ---- The canvas ----
@@ -6200,7 +6901,30 @@ impl Studio {
         let frame = self.frame(index);
         let origin = self.to_window_page((frame.x, frame.y));
         let stamp = frame.stamp;
-        let whole = self.extent(index, range, self.zoom);
+        // Reuse cached per-layer reaches when the document & zoom haven't changed,
+        // avoiding cloning and re-measuring every layer on hover/pan/drag frames.
+        let cached_whole = self.drawn_of(index, band).and_then(|drawn| {
+            if index == self.active && drawn.stamp == stamp && drawn.range == range && same_zoom(drawn.zoom, self.zoom) && drawn.reaches.len() == self.doc.layers.len() {
+                let (from, to) = range;
+                let base = if index != LOOSE {
+                    let f = self.frame(index);
+                    if f.area.is_none() {
+                        return Some(Rect::new(0, 0, ((f.width as f32 * self.zoom).round() as i32).max(1), ((f.height as f32 * self.zoom).round() as i32).max(1)));
+                    }
+                    Rect::new(0, 0, ((f.width as f32 * self.zoom).round() as i32).max(1), ((f.height as f32 * self.zoom).round() as i32).max(1))
+                } else {
+                    Rect::default()
+                };
+                let whole = self.doc.layers.iter().enumerate().take(to).skip(from).filter(|(_, l)| !l.hidden).fold(base, |acc, (i, _)| drawn::both(acc, drawn.reaches[i]));
+                Some(whole)
+            } else {
+                None
+            }
+        });
+        let whole = match cached_whole {
+            Some(whole) => whole,
+            None => self.extent(index, range, self.zoom),
+        };
         // What of it is in the view, counted from its corner.
         let seen = view.moved(-origin.0, -origin.1).intersect(whole);
         if self.shown.len() < self.frame_count() {
@@ -6270,17 +6994,35 @@ impl Studio {
     /// them is drawn, shadows and all.
     fn extent(&mut self, index: usize, (from, to): (usize, usize), times: f32) -> Rect {
         if index != LOOSE {
-            let frame = self.frame(index);
-            let size = Rect::new(0, 0, ((frame.width as f32 * times).round() as i32).max(1), ((frame.height as f32 * times).round() as i32).max(1));
-            // On a board, as far as what is in it goes, none of it cut off.
-            if frame.area.is_none() {
+            let (fw, fh, has_area) = {
+                let frame = self.frame(index);
+                (frame.width, frame.height, frame.area.is_some())
+            };
+            let size = Rect::new(0, 0, ((fw as f32 * times).round() as i32).max(1), ((fh as f32 * times).round() as i32).max(1));
+            if !has_area {
                 return size;
             }
-            let layers: Vec<Layer> = frame.layers.iter().filter(|layer| !layer.hidden).cloned().collect();
-            return layers.iter().map(|layer| drawn::reach(layer, times, &mut self.text)).fold(size, drawn::both);
+            if index == self.active {
+                let layers = std::mem::take(&mut self.doc.layers);
+                let out = layers.iter().filter(|layer| !layer.hidden).fold(size, |acc, layer| drawn::both(acc, drawn::reach(layer, times, &mut self.text)));
+                self.doc.layers = layers;
+                return out;
+            }
+            let layers = std::mem::take(&mut self.pages[self.page].frames[index].layers);
+            let out = layers.iter().filter(|layer| !layer.hidden).fold(size, |acc, layer| drawn::both(acc, drawn::reach(layer, times, &mut self.text)));
+            self.pages[self.page].frames[index].layers = layers;
+            return out;
         }
-        let layers: Vec<Layer> = self.loose().layers.iter().take(to).skip(from).filter(|layer| !layer.hidden).cloned().collect();
-        layers.iter().map(|layer| drawn::reach(layer, times, &mut self.text)).fold(Rect::default(), drawn::both)
+        if self.active == LOOSE {
+            let layers = std::mem::take(&mut self.doc.layers);
+            let out = layers.iter().take(to).skip(from).filter(|layer| !layer.hidden).fold(Rect::default(), |acc, layer| drawn::both(acc, drawn::reach(layer, times, &mut self.text)));
+            self.doc.layers = layers;
+            return out;
+        }
+        let layers = std::mem::take(&mut self.pages[self.page].loose.layers);
+        let out = layers.iter().take(to).skip(from).filter(|layer| !layer.hidden).fold(Rect::default(), |acc, layer| drawn::both(acc, drawn::reach(layer, times, &mut self.text)));
+        self.pages[self.page].loose.layers = layers;
+        out
     }
 
     /// What was drawn last of a frame, or of a band of the page's own
@@ -6345,87 +7087,427 @@ impl Studio {
         let layout = self.layout();
         let view = layout.view;
         self.pill = None;
-        // The page: dots on its ground, the frames on that, each over light
-        // squares where it is see-through. A board is on its paper.
-        if self.on_board() {
-            let paper = std::time::Instant::now();
-            self.draw_paper(out, view);
-            self.draw_debug.paper_ms = paper.elapsed().as_secs_f32() * 1000.0;
-            self.draw_debug.mark("paper");
-        } else {
-            // The page's canvas, as it is colored, and its dots.
-            let (_, canvas, dot) = CANVASES[usize::from(self.pages[self.page].canvas).min(CANVASES.len() - 1)];
-            out.par_chunks_mut(1 << 16).for_each(|part| part.fill(canvas));
-            let dots = 24;
-            let (ox, oy) = (self.pan.0.rem_euclid(dots as f32) as i32, self.pan.1.rem_euclid(dots as f32) as i32);
-            for y in (view.y + oy..view.bottom()).step_by(dots as usize) {
-                for x in (view.x + ox..view.right()).step_by(dots as usize) {
-                    out[(y * width + x) as usize] = dot;
-                }
-            }
-        }
         // Everything on the page in its order, bottom to top: the frames,
         // and the page's own layers between them in bands, each drawn
         // apart, as nothing of them is in a frame.
         self.keep_order();
-        for piece in self.pieces() {
-            let (index, band, range) = match piece {
-                order::Piece::Frame(index) => (index, 0, drawn::ALL),
-                order::Piece::Band(band, range) => (LOOSE, band, range),
-                // The page's own spotlights darken everything drawn so far,
-                // frames and all, within the view.
-                order::Piece::Spot => {
-                    self.loose().light_page(out, width, view, (self.zoom, self.pan));
+        let pieces = self.pieces();
+
+        // Fast single-pass path when there is one piece at 1:1 zoom: fuses the
+        // background fill + dots with compositing `drawn.pixels`, writing every
+        // pixel of the framebuffer once instead of twice.
+        let mut fused_done = false;
+        if pieces.len() == 1 {
+            if let Some((index, band, range)) = match pieces[0] {
+                order::Piece::Frame(index) => Some((index, 0, drawn::ALL)),
+                order::Piece::Band(band, range) => Some((LOOSE, band, range)),
+                order::Piece::Spot => None,
+            } {
+                let (origin, whole) = self.shown_frame(index, band, range, view, stop);
+                let shown = whole.moved(origin.0, origin.1).intersect(view);
+                if let Some(drawn::Drawn { zoom: kept_zoom, part, pixels, .. }) = self.drawn_of(index, band) {
+                    if same_zoom(*kept_zoom, self.zoom) {
+                        let drawn = part.moved(origin.0, origin.1).intersect(shown);
+                        let on_page = index == LOOSE || self.frame(index).area.is_some();
+                        let wu = width as usize;
+                        let dx_start = drawn.x.max(0) as usize;
+                        let dx_end = drawn.right().max(0) as usize;
+                        let dy_start = drawn.y;
+                        let dy_end = drawn.bottom();
+                        let has_drawn = !drawn.is_empty();
+                        let src_x = (drawn.x - origin.0 - part.x) as usize;
+                        let part_w = part.w as usize;
+                        let span_w = drawn.w.max(0) as usize;
+                        let x_off = drawn.x - origin.0;
+                        if self.on_board() && on_page {
+                            let paper_t = std::time::Instant::now();
+                            let (paper, dots) = self.paper();
+                            let mut step = board::DOT_STEP * self.zoom;
+                            while step < 9.0 {
+                                step *= 2.0;
+                            }
+                            let big = if self.zoom >= 1.6 { 2 } else { 1 };
+                            let (ox, oy) = (self.pan.0.rem_euclid(step), self.pan.1.rem_euclid(step));
+                            let mut xs: Vec<usize> = Vec::with_capacity(((view.w as f32 / step) as usize + 2) * big as usize);
+                            let mut x = view.x as f32 + ox;
+                            let right = view.right();
+                            while x < right as f32 {
+                                let px = x as i32;
+                                for dx in 0..big {
+                                    if px + dx < right {
+                                        xs.push((px + dx) as usize);
+                                    }
+                                }
+                                x += step;
+                            }
+                            let mut dot_rows = vec![false; height.max(0) as usize];
+                            let mut y = view.y as f32 + oy;
+                            let bottom = view.bottom();
+                            while y < bottom as f32 {
+                                let py = y as i32;
+                                for dy in 0..big {
+                                    if py + dy < bottom && py + dy >= 0 {
+                                        dot_rows[(py + dy) as usize] = true;
+                                    }
+                                }
+                                y += step;
+                            }
+                            out.par_chunks_exact_mut(wu).enumerate().for_each(|(row, line)| {
+                                let y = row as i32;
+                                if !has_drawn || y < dy_start || y >= dy_end {
+                                    line.fill(paper);
+                                    if dot_rows[row] {
+                                        for &px in &xs {
+                                            line[px] = dots;
+                                        }
+                                    }
+                                    return;
+                                }
+                                let src_row = (y - origin.1 - part.y) as usize * part_w + src_x;
+                                let from = &pixels[src_row..src_row + span_w];
+                                if dot_rows[row] {
+                                    line.fill(paper);
+                                    for &px in &xs {
+                                        line[px] = dots;
+                                    }
+                                    let dst = &mut line[dx_start..dx_end];
+                                    let mut i = 0;
+                                    while i + 4 <= span_w {
+                                        let (c0, c1, c2, c3) = (from[i], from[i + 1], from[i + 2], from[i + 3]);
+                                        if (c0 | c1 | c2 | c3) == 0 {
+                                            i += 4;
+                                            continue;
+                                        }
+                                        for (d, color) in dst[i..i + 4].iter_mut().zip([c0, c1, c2, c3]) {
+                                            let alpha = color >> 24;
+                                            if alpha == 255 {
+                                                *d = color & 0xFF_FFFF;
+                                            } else if alpha > 0 {
+                                                *d = canvas::mix(*d, color & 0xFF_FFFF, alpha + (alpha >> 7));
+                                            }
+                                        }
+                                        i += 4;
+                                    }
+                                    while i < span_w {
+                                        let color = from[i];
+                                        let alpha = color >> 24;
+                                        if alpha == 255 {
+                                            dst[i] = color & 0xFF_FFFF;
+                                        } else if alpha > 0 {
+                                            dst[i] = canvas::mix(dst[i], color & 0xFF_FFFF, alpha + (alpha >> 7));
+                                        }
+                                        i += 1;
+                                    }
+                                } else {
+                                    if dx_start > 0 {
+                                        line[..dx_start].fill(paper);
+                                    }
+                                    let dst = &mut line[dx_start..dx_end];
+                                    let mut i = 0;
+                                    while i + 4 <= span_w {
+                                        let (c0, c1, c2, c3) = (from[i], from[i + 1], from[i + 2], from[i + 3]);
+                                        if (c0 | c1 | c2 | c3) == 0 {
+                                            dst[i] = paper;
+                                            dst[i + 1] = paper;
+                                            dst[i + 2] = paper;
+                                            dst[i + 3] = paper;
+                                            i += 4;
+                                            continue;
+                                        }
+                                        if (c0 & c1 & c2 & c3) >= 0xFF00_0000 {
+                                            dst[i] = c0 & 0xFF_FFFF;
+                                            dst[i + 1] = c1 & 0xFF_FFFF;
+                                            dst[i + 2] = c2 & 0xFF_FFFF;
+                                            dst[i + 3] = c3 & 0xFF_FFFF;
+                                            i += 4;
+                                            continue;
+                                        }
+                                        for (d, color) in dst[i..i + 4].iter_mut().zip([c0, c1, c2, c3]) {
+                                            let alpha = color >> 24;
+                                            *d = if alpha == 0 {
+                                                paper
+                                            } else if alpha == 255 {
+                                                color & 0xFF_FFFF
+                                            } else {
+                                                canvas::mix(paper, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                            };
+                                        }
+                                        i += 4;
+                                    }
+                                    while i < span_w {
+                                        let color = from[i];
+                                        let alpha = color >> 24;
+                                        dst[i] = if alpha == 0 {
+                                            paper
+                                        } else if alpha == 255 {
+                                            color & 0xFF_FFFF
+                                        } else {
+                                            canvas::mix(paper, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                        };
+                                        i += 1;
+                                    }
+                                    if dx_end < wu {
+                                        line[dx_end..].fill(paper);
+                                    }
+                                }
+                            });
+                            self.draw_debug.paper_ms = paper_t.elapsed().as_secs_f32() * 1000.0;
+                            self.draw_debug.mark("paper");
+                            fused_done = true;
+                        } else if !self.on_board() && !on_page {
+                            let (_, canvas_bg, dot) = CANVASES[usize::from(self.pages[self.page].canvas).min(CANVASES.len() - 1)];
+                            let dots = 24usize;
+                            let (ox, oy) = (self.pan.0.rem_euclid(dots as f32) as i32, self.pan.1.rem_euclid(dots as f32) as i32);
+                            let x_start = (view.x + ox) as usize;
+                            let x_end = view.right() as usize;
+                            let y_start_dot = view.y + oy;
+                            let y_end_dot = view.bottom();
+                            out.par_chunks_exact_mut(wu).enumerate().for_each(|(row, line)| {
+                                let y = row as i32;
+                                let is_dot_row = y >= y_start_dot && y < y_end_dot && (y - y_start_dot) as usize % dots == 0;
+                                if !has_drawn || y < dy_start || y >= dy_end {
+                                    line.fill(canvas_bg);
+                                    if is_dot_row {
+                                        for x in (x_start..x_end).step_by(dots) {
+                                            line[x] = dot;
+                                        }
+                                    }
+                                    return;
+                                }
+                                if dx_start > 0 {
+                                    line[..dx_start].fill(canvas_bg);
+                                }
+                                if dx_end < wu {
+                                    line[dx_end..].fill(canvas_bg);
+                                }
+                                if is_dot_row {
+                                    for x in (x_start..x_end).step_by(dots) {
+                                        if x < dx_start || x >= dx_end {
+                                            line[x] = dot;
+                                        }
+                                    }
+                                }
+                                let dst = &mut line[dx_start..dx_end];
+                                let src_row = (y - origin.1 - part.y) as usize * part_w + src_x;
+                                let from = &pixels[src_row..src_row + span_w];
+                                let light_row = (y - origin.1) / 10;
+                                let mut i = 0;
+                                while i + 4 <= span_w {
+                                    let (c0, c1, c2, c3) = (from[i], from[i + 1], from[i + 2], from[i + 3]);
+                                    if (c0 & c1 & c2 & c3) >= 0xFF00_0000 {
+                                        dst[i] = c0 & 0xFF_FFFF;
+                                        dst[i + 1] = c1 & 0xFF_FFFF;
+                                        dst[i + 2] = c2 & 0xFF_FFFF;
+                                        dst[i + 3] = c3 & 0xFF_FFFF;
+                                        i += 4;
+                                        continue;
+                                    }
+                                    for k in 0..4 {
+                                        let color = from[i + k];
+                                        let alpha = color >> 24;
+                                        dst[i + k] = if alpha == 255 {
+                                            color & 0xFF_FFFF
+                                        } else {
+                                            let light = ((x_off + (i + k) as i32) / 10 + light_row) % 2 == 0;
+                                            canvas::mix(if light { 0xFFFFFF } else { 0xE6E6E6 }, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                        };
+                                    }
+                                    i += 4;
+                                }
+                                while i < span_w {
+                                    let color = from[i];
+                                    let alpha = color >> 24;
+                                    dst[i] = if alpha == 255 {
+                                        color & 0xFF_FFFF
+                                    } else {
+                                        let light = ((x_off + i as i32) / 10 + light_row) % 2 == 0;
+                                        canvas::mix(if light { 0xFFFFFF } else { 0xE6E6E6 }, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                    };
+                                    i += 1;
+                                }
+                            });
+                            fused_done = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !fused_done {
+            // The page: dots on its ground, the frames on that, each over light
+            // squares where it is see-through. A board is on its paper.
+            if self.on_board() {
+                let paper = std::time::Instant::now();
+                self.draw_paper(out, view);
+                self.draw_debug.paper_ms = paper.elapsed().as_secs_f32() * 1000.0;
+                self.draw_debug.mark("paper");
+            } else {
+                // The page's canvas, as it is colored, and its dots.
+                let (_, canvas_bg, dot) = CANVASES[usize::from(self.pages[self.page].canvas).min(CANVASES.len() - 1)];
+                let dots = 24usize;
+                let (ox, oy) = (self.pan.0.rem_euclid(dots as f32) as i32, self.pan.1.rem_euclid(dots as f32) as i32);
+                let x_start = (view.x + ox) as usize;
+                let x_end = view.right() as usize;
+                let y_start_dot = view.y + oy;
+                let y_end_dot = view.bottom();
+                out.par_chunks_exact_mut(width as usize).enumerate().for_each(|(row, line)| {
+                    line.fill(canvas_bg);
+                    let y = row as i32;
+                    if y >= y_start_dot && y < y_end_dot && (y - y_start_dot) as usize % dots == 0 {
+                        for x in (x_start..x_end).step_by(dots) {
+                            line[x] = dot;
+                        }
+                    }
+                });
+            }
+            for piece in pieces {
+                let (index, band, range) = match piece {
+                    order::Piece::Frame(index) => (index, 0, drawn::ALL),
+                    order::Piece::Band(band, range) => (LOOSE, band, range),
+                    // The page's own spotlights darken everything drawn so far,
+                    // frames and all, within the view.
+                    order::Piece::Spot => {
+                        self.loose().light_page(out, width, view, (self.zoom, self.pan));
+                        continue;
+                    }
+                };
+                let (origin, whole) = self.shown_frame(index, band, range, view, stop);
+                let shown = whole.moved(origin.0, origin.1).intersect(view);
+                let Some(drawn::Drawn { zoom: kept_zoom, part, pixels, .. }) = self.drawn_of(index, band) else { continue };
+                // Drawn at another zoom while the page moves: where each pixel
+                // of the window falls in what was drawn, by the nearest one.
+                let by = if same_zoom(*kept_zoom, self.zoom) { 1.0 } else { kept_zoom / self.zoom };
+                let reach = match by == 1.0 {
+                    true => part.moved(origin.0, origin.1),
+                    false => {
+                        let (left, top) = ((part.x as f32 / by).ceil() as i32, (part.y as f32 / by).ceil() as i32);
+                        Rect::new(origin.0 + left, origin.1 + top, (part.right() as f32 / by).floor() as i32 - left, (part.bottom() as f32 / by).floor() as i32 - top)
+                    }
+                };
+                let drawn = reach.intersect(shown);
+                // Beside what is shown, nothing; its corner may be past the end
+                // of what was drawn, which no row reaches to.
+                if drawn.is_empty() {
                     continue;
                 }
-            };
-            let (origin, whole) = self.shown_frame(index, band, range, view, stop);
-            let shown = whole.moved(origin.0, origin.1).intersect(view);
-            let Some(drawn::Drawn { zoom: kept_zoom, part, pixels, .. }) = self.drawn_of(index, band) else { continue };
-            // Drawn at another zoom while the page moves: where each pixel
-            // of the window falls in what was drawn, by the nearest one.
-            let by = if same_zoom(*kept_zoom, self.zoom) { 1.0 } else { kept_zoom / self.zoom };
-            let reach = match by == 1.0 {
-                true => part.moved(origin.0, origin.1),
-                false => {
-                    let (left, top) = ((part.x as f32 / by).ceil() as i32, (part.y as f32 / by).ceil() as i32);
-                    Rect::new(origin.0 + left, origin.1 + top, (part.right() as f32 / by).floor() as i32 - left, (part.bottom() as f32 / by).floor() as i32 - top)
-                }
-            };
-            let drawn = reach.intersect(shown);
-            // Beside what is shown, nothing; its corner may be past the end
-            // of what was drawn, which no row reaches to.
-            if drawn.is_empty() {
-                continue;
-            }
-            let at = |along: i32, start: i32, size: i32| (((along as f32 + 0.5) * by) as i32 - start).clamp(0, size - 1) as usize;
-            let columns: Vec<usize> = (drawn.x..drawn.right()).map(|x| at(x - origin.0, part.x, part.w)).collect();
-            // Under a frame on a board is the board, as under the page's
-            // own layers.
-            let on_page = index == LOOSE || self.frame(index).area.is_some();
-            // The rows shared out among the cores, as a 4K window has
-            // millions of pixels to go through.
-            let rows = &mut out[(drawn.y * width) as usize..(drawn.bottom() * width) as usize];
-            rows.par_chunks_mut(width as usize).enumerate().for_each(|(down, line)| {
-                let y = drawn.y + down as i32;
-                let row = &mut line[drawn.x as usize..drawn.right() as usize];
-                let from = &pixels[at(y - origin.1, part.y, part.h) * part.w as usize..][..part.w as usize];
-                let light_row = (y - origin.1) / 10;
-                for (step, (pixel, &column)) in row.iter_mut().zip(&columns).enumerate() {
-                    let color = from[column];
-                    let alpha = color >> 24;
-                    *pixel = match alpha {
-                        255 => color & 0xFF_FFFF,
-                        // The page's own layers over the page, with nothing
-                        // behind them but it and the frames.
-                        _ if on_page => canvas::mix(*pixel, color & 0xFF_FFFF, alpha + (alpha >> 7)),
-                        _ => {
-                            let light = ((drawn.x + step as i32 - origin.0) / 10 + light_row) % 2 == 0;
-                            canvas::mix(if light { 0xFFFFFF } else { 0xE6E6E6 }, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                // Under a frame on a board is the board, as under the page's
+                // own layers.
+                let on_page = index == LOOSE || self.frame(index).area.is_some();
+                // The rows shared out among the cores, as a 4K window has
+                // millions of pixels to go through.
+                let rows = &mut out[(drawn.y * width) as usize..(drawn.bottom() * width) as usize];
+                if by == 1.0 {
+                    let src_x = (drawn.x - origin.0 - part.x) as usize;
+                    let part_w = part.w as usize;
+                    let span_w = drawn.w as usize;
+                    let dx_start = drawn.x as usize;
+                    let dx_end = drawn.right() as usize;
+                    let x_off = drawn.x - origin.0;
+                    rows.par_chunks_mut(width as usize).enumerate().for_each(|(down, line)| {
+                        let y = drawn.y + down as i32;
+                        let row = &mut line[dx_start..dx_end];
+                        let src_row = (y - origin.1 - part.y) as usize * part_w + src_x;
+                        let from = &pixels[src_row..src_row + span_w];
+                        if on_page {
+                            let mut i = 0;
+                            while i + 4 <= span_w {
+                                let (c0, c1, c2, c3) = (from[i], from[i + 1], from[i + 2], from[i + 3]);
+                                if (c0 | c1 | c2 | c3) == 0 {
+                                    i += 4;
+                                    continue;
+                                }
+                                for (dst, color) in row[i..i + 4].iter_mut().zip([c0, c1, c2, c3]) {
+                                    let alpha = color >> 24;
+                                    if alpha == 255 {
+                                        *dst = color & 0xFF_FFFF;
+                                    } else if alpha > 0 {
+                                        *dst = canvas::mix(*dst, color & 0xFF_FFFF, alpha + (alpha >> 7));
+                                    }
+                                }
+                                i += 4;
+                            }
+                            while i < span_w {
+                                let color = from[i];
+                                let alpha = color >> 24;
+                                if alpha == 255 {
+                                    row[i] = color & 0xFF_FFFF;
+                                } else if alpha > 0 {
+                                    row[i] = canvas::mix(row[i], color & 0xFF_FFFF, alpha + (alpha >> 7));
+                                }
+                                i += 1;
+                            }
+                        } else {
+                            let light_row = (y - origin.1) / 10;
+                            let mut i = 0;
+                            while i + 4 <= span_w {
+                                let (c0, c1, c2, c3) = (from[i], from[i + 1], from[i + 2], from[i + 3]);
+                                if (c0 & c1 & c2 & c3) >= 0xFF00_0000 {
+                                    row[i] = c0 & 0xFF_FFFF;
+                                    row[i + 1] = c1 & 0xFF_FFFF;
+                                    row[i + 2] = c2 & 0xFF_FFFF;
+                                    row[i + 3] = c3 & 0xFF_FFFF;
+                                    i += 4;
+                                    continue;
+                                }
+                                for k in 0..4 {
+                                    let color = from[i + k];
+                                    let alpha = color >> 24;
+                                    row[i + k] = if alpha == 255 {
+                                        color & 0xFF_FFFF
+                                    } else {
+                                        let light = ((x_off + (i + k) as i32) / 10 + light_row) % 2 == 0;
+                                        canvas::mix(if light { 0xFFFFFF } else { 0xE6E6E6 }, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                    };
+                                }
+                                i += 4;
+                            }
+                            while i < span_w {
+                                let color = from[i];
+                                let alpha = color >> 24;
+                                row[i] = if alpha == 255 {
+                                    color & 0xFF_FFFF
+                                } else {
+                                    let light = ((x_off + i as i32) / 10 + light_row) % 2 == 0;
+                                    canvas::mix(if light { 0xFFFFFF } else { 0xE6E6E6 }, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                };
+                                i += 1;
+                            }
                         }
-                    };
+                    });
+                } else {
+                    let at = |along: i32, start: i32, size: i32| (((along as f32 + 0.5) * by) as i32 - start).clamp(0, size - 1) as usize;
+                    let columns: Vec<usize> = (drawn.x..drawn.right()).map(|x| at(x - origin.0, part.x, part.w)).collect();
+                    rows.par_chunks_mut(width as usize).enumerate().for_each(|(down, line)| {
+                        let y = drawn.y + down as i32;
+                        let row = &mut line[drawn.x as usize..drawn.right() as usize];
+                        let from = &pixels[at(y - origin.1, part.y, part.h) * part.w as usize..][..part.w as usize];
+                        if on_page {
+                            for (pixel, &column) in row.iter_mut().zip(&columns) {
+                                let color = from[column];
+                                let alpha = color >> 24;
+                                if alpha == 255 {
+                                    *pixel = color & 0xFF_FFFF;
+                                } else if alpha > 0 {
+                                    *pixel = canvas::mix(*pixel, color & 0xFF_FFFF, alpha + (alpha >> 7));
+                                }
+                            }
+                        } else {
+                            let light_row = (y - origin.1) / 10;
+                            let x_off = drawn.x - origin.0;
+                            for (step, (pixel, &column)) in row.iter_mut().zip(&columns).enumerate() {
+                                let color = from[column];
+                                let alpha = color >> 24;
+                                *pixel = if alpha == 255 {
+                                    color & 0xFF_FFFF
+                                } else {
+                                    let light = ((x_off + step as i32) / 10 + light_row) % 2 == 0;
+                                    canvas::mix(if light { 0xFFFFFF } else { 0xE6E6E6 }, color & 0xFF_FFFF, alpha + (alpha >> 7))
+                                };
+                            }
+                        }
+                    });
                 }
-            });
+            }
         }
         self.draw_debug.mark("layers");
         // Each frame's name over its corner; the one worked in, and the one

@@ -16,6 +16,7 @@ struct Kept {
     middle: (f32, f32),
     area: Rect,
     pixels: Arc<Vec<u32>>,
+    all_opaque: bool,
 }
 
 /// So many kept, the last drawn first: one for each of a few dragged
@@ -83,12 +84,12 @@ pub(super) fn draw_kept(out: &mut [u32], part: Rect, picture: &Picture, times: f
         let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         kept.iter().position(|one| near(one).is_some()).map(|at| {
             let one = kept.remove(at);
-            let found = (near(&one).unwrap_or_default(), one.area, one.pixels.clone());
+            let found = (near(&one).unwrap_or_default(), one.area, one.pixels.clone(), one.all_opaque);
             kept.insert(0, one);
             found
         })
     };
-    let (by, from, pixels) = match found {
+    let (by, from, pixels, all_opaque) = match found {
         Some(found) => found,
         None => {
             let size = i64::from(area.w) * i64::from(area.h);
@@ -97,16 +98,17 @@ pub(super) fn draw_kept(out: &mut [u32], part: Rect, picture: &Picture, times: f
             }
             let mut pixels = vec![0u32; size as usize];
             paint_picture(&mut pixels, area, picture, times, text);
+            let all_opaque = pixels.par_chunks(1 << 15).all(|chunk| chunk.iter().all(|&p| p >= 0xFF00_0000));
             let pixels = Arc::new(pixels);
             let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            kept.insert(0, Kept { picture: picture.clone(), times, middle: (at.cx, at.cy), area, pixels: pixels.clone() });
+            kept.insert(0, Kept { picture: picture.clone(), times, middle: (at.cx, at.cy), area, pixels: pixels.clone(), all_opaque });
             let mut all = 0;
             kept.retain(|one| {
                 all += i64::from(one.area.w) * i64::from(one.area.h);
                 all <= ALL_KEPT
             });
             kept.truncate(MOST_KEPT);
-            ((0, 0), area, pixels)
+            ((0, 0), area, pixels, all_opaque)
         }
     };
     let placed = from.moved(by.0, by.1);
@@ -115,18 +117,68 @@ pub(super) fn draw_kept(out: &mut [u32], part: Rect, picture: &Picture, times: f
         return true;
     }
     let wide = part.w as usize;
-    out[((into.y - part.y) * part.w) as usize..((into.bottom() - part.y) * part.w) as usize].par_chunks_mut(wide).enumerate().for_each(|(row, line)| {
+    let span_w = into.w as usize;
+    let dst_x = (into.x - part.x) as usize;
+    let src_x = (into.x - placed.x) as usize;
+    let placed_w = placed.w as usize;
+    let rows = &mut out[((into.y - part.y) * part.w) as usize..((into.bottom() - part.y) * part.w) as usize];
+    if all_opaque {
+        let copy_row = |(row, line): (usize, &mut [u32])| {
+            let y = into.y + row as i32;
+            let source = &pixels[(y - placed.y) as usize * placed_w + src_x..][..span_w];
+            line[dst_x..dst_x + span_w].copy_from_slice(source);
+        };
+        if span_w * into.h as usize >= 1 << 16 {
+            rows.par_chunks_mut(wide).enumerate().for_each(copy_row);
+        } else {
+            rows.chunks_mut(wide).enumerate().for_each(copy_row);
+        }
+        return true;
+    }
+    let row_fn = |(row, line): (usize, &mut [u32])| {
         let y = into.y + row as i32;
-        let source = &pixels[((y - placed.y) * placed.w + into.x - placed.x) as usize..][..into.w as usize];
-        let target = &mut line[(into.x - part.x) as usize..][..into.w as usize];
-        for (pixel, &color) in target.iter_mut().zip(source) {
+        let source = &pixels[(y - placed.y) as usize * placed_w + src_x..][..span_w];
+        let target = &mut line[dst_x..dst_x + span_w];
+        let mut i = 0;
+        while i + 4 <= span_w {
+            let (c0, c1, c2, c3) = (source[i], source[i + 1], source[i + 2], source[i + 3]);
+            if (c0 & c1 & c2 & c3) >= 0xFF00_0000 {
+                target[i] = c0;
+                target[i + 1] = c1;
+                target[i + 2] = c2;
+                target[i + 3] = c3;
+                i += 4;
+                continue;
+            }
+            if (c0 | c1 | c2 | c3) == 0 {
+                i += 4;
+                continue;
+            }
+            for k in 0..4 {
+                let color = source[i + k];
+                match color >> 24 {
+                    0 => {}
+                    255 => target[i + k] = color,
+                    alpha => target[i + k] = over(target[i + k], color & 0xFF_FFFF, alpha as f32 * (1.0 / 255.0)),
+                }
+            }
+            i += 4;
+        }
+        while i < span_w {
+            let color = source[i];
             match color >> 24 {
                 0 => {}
-                255 => *pixel = color,
-                alpha => *pixel = over(*pixel, color & 0xFF_FFFF, alpha as f32 / 255.0),
+                255 => target[i] = color,
+                alpha => target[i] = over(target[i], color & 0xFF_FFFF, alpha as f32 * (1.0 / 255.0)),
             }
+            i += 1;
         }
-    });
+    };
+    if span_w * into.h as usize >= 1 << 16 {
+        rows.par_chunks_mut(wide).enumerate().for_each(row_fn);
+    } else {
+        rows.chunks_mut(wide).enumerate().for_each(row_fn);
+    }
     true
 }
 

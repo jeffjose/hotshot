@@ -89,7 +89,8 @@ pub fn shade(which: usize, across: f32, down: f32, noise: f32) -> u32 {
         // Each patch laid over what is there, less of it the further
         // from its middle, and none past its reach.
         Kind::Mesh(under, patches) => patches.iter().fold(parts(under), |color, &(x, y, reach, patch)| {
-            let near = (1.0 - (across - x).hypot(down - y) / reach).clamp(0.0, 1.0);
+            let (dx, dy) = (across - x, down - y);
+            let near = (1.0 - (dx * dx + dy * dy).sqrt() / reach).clamp(0.0, 1.0);
             between(color, parts(patch), near * near * (3.0 - 2.0 * near))
         }),
         // How far along the line the place is, from one corner of the
@@ -103,6 +104,66 @@ pub fn shade(which: usize, across: f32, down: f32, noise: f32) -> u32 {
     };
     let whole = |part: f32| (part + noise - 0.5).round().clamp(0.0, 255.0) as u32;
     whole(color[0]) << 16 | whole(color[1]) << 8 | whole(color[2])
+}
+
+/// Precomputed backdrop parameters for fast per-pixel shading without
+/// redundant `sin_cos` or color unpacking.
+pub(crate) enum PreparedBackdrop {
+    Plain(u32),
+    Mesh([f32; 3], Vec<(f32, f32, f32, [f32; 3])>),
+    Line(f32, f32, f32, Vec<[f32; 3]>),
+}
+
+impl PreparedBackdrop {
+    pub(crate) fn new(which: usize) -> Self {
+        let parts = |color: u32| [(color >> 16 & 0xFF) as f32, (color >> 8 & 0xFF) as f32, (color & 0xFF) as f32];
+        match BACKDROPS[which.min(BACKDROPS.len() - 1)].1 {
+            Kind::Plain(color) => PreparedBackdrop::Plain(color),
+            Kind::Mesh(under, patches) => PreparedBackdrop::Mesh(
+                parts(under),
+                patches.iter().map(|&(x, y, reach, patch)| (x, y, 1.0 / reach, parts(patch))).collect(),
+            ),
+            Kind::Line(angle, colors) => {
+                let (sine, cosine) = angle.to_radians().sin_cos();
+                let inv = 1.0 / (cosine.abs() + sine.abs());
+                PreparedBackdrop::Line(sine * inv, cosine * inv, (colors.len() - 1) as f32, colors.iter().map(|&c| parts(c)).collect())
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn shade(&self, across: f32, down: f32, noise: f32) -> u32 {
+        let color = match self {
+            PreparedBackdrop::Plain(color) => return *color,
+            PreparedBackdrop::Mesh(under, patches) => {
+                let mut color = *under;
+                for &(x, y, inv_reach, patch) in patches {
+                    let (dx, dy) = (across - x, down - y);
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let near = 1.0 - dist * inv_reach;
+                    if near > 0.0 {
+                        let t = near * near * (3.0 - 2.0 * near);
+                        color[0] += (patch[0] - color[0]) * t;
+                        color[1] += (patch[1] - color[1]) * t;
+                        color[2] += (patch[2] - color[2]) * t;
+                    }
+                }
+                color
+            }
+            PreparedBackdrop::Line(s_inv, c_inv, span, colors) => {
+                let along = (((across - 0.5) * *c_inv + (down - 0.5) * *s_inv) + 0.5).clamp(0.0, 1.0) * *span;
+                let from = (along as usize).min(colors.len() - 2);
+                let t = along - from as f32;
+                let (a, b) = (colors[from], colors[from + 1]);
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+            }
+        };
+        let off = noise - 0.5;
+        let r = (color[0] + off).round().clamp(0.0, 255.0) as u32;
+        let g = (color[1] + off).round().clamp(0.0, 255.0) as u32;
+        let b = (color[2] + off).round().clamp(0.0, 255.0) as u32;
+        r << 16 | g << 8 | b
+    }
 }
 
 /// How much room there is round the picture, in pixels of a screen 1080
@@ -342,9 +403,14 @@ fn read_color(word: &str) -> Option<u32> {
 
 /// The error function, near enough for a shadow's edge: Abramowitz and
 /// Stegun's, to within a ten-thousandth.
+#[inline(always)]
 pub(crate) fn erf(x: f32) -> f32 {
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
+    let ax = x.abs();
+    if ax >= 4.0 {
+        return 1.0f32.copysign(x);
+    }
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-ax * ax).exp();
     y.copysign(x)
 }
 
@@ -419,9 +485,11 @@ impl Frame {
 
 /// How far a point, counted from the middle of a rectangle with rounded
 /// corners, is from its edge.
+#[inline(always)]
 pub(crate) fn round_box(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
     let (across, down) = (x.abs() - (half_w - radius), y.abs() - (half_h - radius));
-    across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - radius
+    let (ax, ay) = (across.max(0.0), down.max(0.0));
+    (ax * ax + ay * ay).sqrt() + across.max(down).min(0.0) - radius
 }
 
 /// Sets a picture in its frame. The picture has in the top byte of each
@@ -434,95 +502,187 @@ pub fn set(frame: Frame, picture: &[u32], width: i32, height: i32, round: i32, s
     let room = frame.room(scale);
     let (wide, high) = (width + 2 * room.0, height + 2 * room.1);
     let outer = ((frame.radius.max(0) as f32 * scale).round()).min(wide.min(high) as f32 / 2.0);
-    let mut out = vec![0u32; (wide * high) as usize];
+    let len = (wide * high) as usize;
+    let mut out: Vec<u32> = Vec::with_capacity(len);
     let radius = (round as f32).max(2.0 * scale);
     // In a window, its bar is over the picture, in the room there; and the
     // shadow and the rounding of the corners are the window's, bar and all.
     // Its bar is dark over a dark picture, as an app in dark mode has it.
     let bar = frame.bar(scale);
-    let corner = if frame.window != Window::None { radius.max(frame.window.radius() * scale) } else { radius };
+    let has_window = frame.window != Window::None;
+    let corner = if has_window { radius.max(frame.window.radius() * scale) } else { radius };
     let (box_x, box_y, box_w, box_h) = (room.0 as f32, (room.1 - bar) as f32, width as f32, (height + bar) as f32);
     let (half_w, half_h) = (box_w / 2.0, box_h / 2.0);
+    let (box_cx, box_cy) = (box_x + half_w, box_y + half_h);
     let dark = crate::chrome::is_dark(frame.window, frame.theme, picture, width, height);
     let drawn = crate::chrome::Bar { style: frame.window, dark, title, address: "" };
     let bar_pixels = if bar > 0 { crate::chrome::bar_pixels(width, bar, scale, drawn, text) } else { Vec::new() };
-    out.par_chunks_mut(wide as usize).enumerate().for_each(|(y, row)| {
+
+    let prepared_bg = match frame.backdrop {
+        Backdrop::Gradient(which) => Some(PreparedBackdrop::new(which)),
+        _ => None,
+    };
+    let photo_info = match frame.backdrop {
+        Backdrop::Photo => photo.filter(|p| p.width > 0 && p.height > 0).map(|p| {
+            let times = (wide as f32 / p.width as f32).max(high as f32 / p.height as f32);
+            (p, 1.0 / times, wide as f32 * 0.5, high as f32 * 0.5, p.width as f32 * 0.5, p.height as f32 * 0.5)
+        }),
+        _ => None,
+    };
+    struct PreShadow {
+        cx: f32,
+        cy: f32,
+        wide_half: f32,
+        high_half: f32,
+        rad: f32,
+        deviation: f32,
+        inv_dev_s2: f32,
+        reach_cut: f32,
+        rgb: [f32; 3],
+        alpha_max: f32,
+    }
+    let pre_shadows: Vec<PreShadow> = frame.shadow.layers().iter().rev().map(|layer| {
+        let (dx, dy, grow) = (f32::from(layer.x) * scale, f32::from(layer.y) * scale, f32::from(layer.spread) * scale);
+        let (wide_half, high_half) = ((half_w + grow).max(0.0), (half_h + grow).max(0.0));
+        let rad = (corner + grow).clamp(0.0, wide_half.min(high_half));
+        let deviation = f32::from(layer.blur.max(0)) * scale / 2.0;
+        let inv_dev_s2 = if deviation >= 0.5 { 1.0 / (deviation * std::f32::consts::SQRT_2) } else { 0.0 };
+        PreShadow {
+            cx: box_cx + dx,
+            cy: box_cy + dy,
+            wide_half,
+            high_half,
+            rad,
+            deviation,
+            inv_dev_s2,
+            reach_cut: 4.0 * deviation * std::f32::consts::SQRT_2,
+            rgb: [(layer.color >> 16 & 0xFF) as f32, (layer.color >> 8 & 0xFF) as f32, (layer.color & 0xFF) as f32],
+            alpha_max: (layer.color >> 24) as f32 / 255.0,
+        }
+    }).collect();
+
+    let (inv_wide, inv_high) = (1.0 / wide as f32, 1.0 / high as f32);
+    let (outer_hw, outer_hh) = (wide as f32 * 0.5, high as f32 * 0.5);
+    let corner_safe_w = half_w - corner - 1.0;
+    let corner_safe_h = half_h - corner - 1.0;
+    let outer_safe_w = outer_hw - outer - 1.0;
+    let outer_safe_h = outer_hh - outer - 1.0;
+
+    out.spare_capacity_mut()[..len].par_chunks_mut(wide as usize).enumerate().for_each(|(y, row)| {
         let y = y as i32;
+        let py = y - room.1;
+        let yf = y as f32 + 0.5;
+        let down = yf * inv_high;
+        let in_pic_y = py >= 0 && py < height;
+        let in_bar_y = bar > 0 && py < 0 && py >= -bar;
+        let win_safe_y = !has_window || (yf - box_cy).abs() <= corner_safe_h;
+        let out_safe_y = outer <= 0.0 || (yf - outer_hh).abs() <= outer_safe_h;
+
+        let photo_row = photo_info.map(|(p, inv_t, wh, hh, pw, ph)| {
+            let sy = ((y as f32 - hh) * inv_t + ph).clamp(0.0, p.height as f32 - 1.0) as i32;
+            (&p.pixels[(sy * p.width) as usize..][..p.width as usize], inv_t, wh, pw, p.width as f32 - 1.0)
+        });
+
         for (x, pixel) in row.iter_mut().enumerate() {
             let x = x as i32;
-            // What is behind: a color between the two, by how far the
-            // pixel is from one corner towards the other, with a little
-            // noise so that the steps between colors do not show.
-            let behind = match frame.backdrop {
-                Backdrop::None => None,
-                Backdrop::Gradient(which) => Some(shade(which, (x as f32 + 0.5) / wide as f32, (y as f32 + 0.5) / high as f32, ((x * 7 + y * 13) % 16) as f32 / 16.0)),
-                // The photograph, as large as it takes to cover, and its
-                // middle in the middle.
-                Backdrop::Photo => photo.filter(|photo| photo.width > 0 && photo.height > 0).map(|photo| {
-                    let times = (wide as f32 / photo.width as f32).max(high as f32 / photo.height as f32);
-                    let sx = ((x as f32 - wide as f32 / 2.0) / times + photo.width as f32 / 2.0).clamp(0.0, photo.width as f32 - 1.0) as i32;
-                    let sy = ((y as f32 - high as f32 / 2.0) / times + photo.height as f32 / 2.0).clamp(0.0, photo.height as f32 - 1.0) as i32;
-                    photo.pixels[(sy * photo.width + sx) as usize] & 0xFF_FFFF
-                }),
+            let px = x - room.0;
+            let xf = x as f32 + 0.5;
+
+            let shown = if in_pic_y && px >= 0 && px < width {
+                Some(picture[(py * width + px) as usize])
+            } else if in_bar_y && px >= 0 && px < width {
+                Some(bar_pixels[((py + bar) * width + px) as usize] | 0xFF00_0000)
+            } else {
+                None
             };
-            // The shadows here, as CSS casts them: each the picture's
-            // shape moved, grown, and blurred as by a Gaussian, whose
-            // edge falls off as the error function does; the first of
-            // them over the rest. What comes of them all is a color,
-            // made fainter by how opaque it is, and how opaque.
-            let (mut cast, mut cover) = ([0.0f32; 3], 0.0f32);
-            for layer in frame.shadow.layers().iter().rev() {
-                let (dx, dy, grow) = (f32::from(layer.x) * scale, f32::from(layer.y) * scale, f32::from(layer.spread) * scale);
-                let (wide_half, high_half) = ((half_w + grow).max(0.0), (half_h + grow).max(0.0));
-                let away = round_box(x as f32 + 0.5 - box_x - half_w - dx, y as f32 + 0.5 - box_y - half_h - dy, wide_half, high_half, (corner + grow).clamp(0.0, wide_half.min(high_half)));
-                let deviation = f32::from(layer.blur.max(0)) * scale / 2.0;
-                let near = if deviation < 0.5 { (0.5 - away).clamp(0.0, 1.0) } else { 0.5 * (1.0 - erf(away / (deviation * std::f32::consts::SQRT_2))) };
-                let alpha = near * (layer.color >> 24) as f32 / 255.0;
-                for (part, shift) in cast.iter_mut().zip([16, 8, 0]) {
-                    *part = (layer.color >> shift & 0xFF) as f32 * alpha + *part * (1.0 - alpha);
+
+            // Fast path: fully opaque picture/bar pixel strictly inside rounded
+            // window and outer bounds completely occludes backdrop & shadow.
+            if let Some(over) = shown {
+                if over >> 24 == 255
+                    && (win_safe_y || (xf - box_cx).abs() <= corner_safe_w)
+                    && (out_safe_y || (xf - outer_hw).abs() <= outer_safe_w)
+                {
+                    pixel.write(over);
+                    continue;
                 }
-                cover = alpha + cover * (1.0 - alpha);
             }
-            let whole = |parts: [f32; 3]| parts.iter().zip([16, 8, 0]).fold(0, |color, (part, shift)| color | (part.round().clamp(0.0, 255.0) as u32) << shift);
+
+            let behind = if let Some(bg) = &prepared_bg {
+                Some(bg.shade(xf * inv_wide, down, ((x * 7 + y * 13) & 15) as f32 * (1.0 / 16.0)))
+            } else if let Some((prow, inv_t, wh, pw, max_x)) = photo_row {
+                let sx = ((x as f32 - wh) * inv_t + pw).clamp(0.0, max_x) as i32;
+                Some(prow[sx as usize] & 0xFF_FFFF)
+            } else {
+                None
+            };
+
+            let (mut cast, mut cover) = ([0.0f32; 3], 0.0f32);
+            for s in &pre_shadows {
+                let away = round_box(xf - s.cx, yf - s.cy, s.wide_half, s.high_half, s.rad);
+                let near = if s.deviation < 0.5 {
+                    (0.5 - away).clamp(0.0, 1.0)
+                } else if away >= s.reach_cut {
+                    0.0
+                } else if away <= -s.reach_cut {
+                    1.0
+                } else {
+                    0.5 * (1.0 - erf(away * s.inv_dev_s2))
+                };
+                if near > 0.0 {
+                    let alpha = near * s.alpha_max;
+                    let inv_a = 1.0 - alpha;
+                    cast[0] = s.rgb[0] * alpha + cast[0] * inv_a;
+                    cast[1] = s.rgb[1] * alpha + cast[1] * inv_a;
+                    cast[2] = s.rgb[2] * alpha + cast[2] * inv_a;
+                    cover = alpha + cover * inv_a;
+                }
+            }
             let (mut color, mut opaque) = match behind {
                 Some(color) => (color, 255),
                 None => (0, 0),
             };
             if cover > 0.0 {
                 (color, opaque) = match behind {
-                    Some(color) => (whole([0, 1, 2].map(|at| ((color >> [16, 8, 0][at] & 0xFF) as f32) * (1.0 - cover) + cast[at])), 255),
-                    None => (whole(cast.map(|part| part / cover)), (cover * 255.0).round() as u32),
+                    Some(bg) => {
+                        let inv_c = 1.0 - cover;
+                        let r = (((bg >> 16 & 0xFF) as f32) * inv_c + cast[0]).round().clamp(0.0, 255.0) as u32;
+                        let g = (((bg >> 8 & 0xFF) as f32) * inv_c + cast[1]).round().clamp(0.0, 255.0) as u32;
+                        let b = (((bg & 0xFF) as f32) * inv_c + cast[2]).round().clamp(0.0, 255.0) as u32;
+                        (r << 16 | g << 8 | b, 255)
+                    }
+                    None => {
+                        let inv_c = 1.0 / cover;
+                        let r = (cast[0] * inv_c).round().clamp(0.0, 255.0) as u32;
+                        let g = (cast[1] * inv_c).round().clamp(0.0, 255.0) as u32;
+                        let b = (cast[2] * inv_c).round().clamp(0.0, 255.0) as u32;
+                        (r << 16 | g << 8 | b, (cover * 255.0).round() as u32)
+                    }
                 };
             }
-            // And the picture over it, where the pixel is in it; or the
-            // window's bar. In a window, nothing of either outside the
-            // curve of its corners.
-            let (px, py) = (x - room.0, y - room.1);
-            let shown = if px >= 0 && py >= 0 && px < width && py < height {
-                Some(picture[(py * width + px) as usize])
-            } else if bar > 0 && px >= 0 && px < width && py < 0 && py >= -bar {
-                Some(bar_pixels[((py + bar) * width + px) as usize] | 0xFF00_0000)
-            } else {
-                None
-            };
             if let Some(over) = shown {
-                let mut cover = over >> 24;
-                if frame.window != Window::None {
-                    let inside = round_box(x as f32 + 0.5 - box_x - half_w, y as f32 + 0.5 - box_y - half_h, half_w, half_h, corner);
-                    cover = (cover as f32 * (0.5 - inside).clamp(0.0, 1.0)) as u32;
+                let mut cov = over >> 24;
+                if has_window && !(win_safe_y || (xf - box_cx).abs() <= corner_safe_w) {
+                    let inside = round_box(xf - box_cx, yf - box_cy, half_w, half_h, corner);
+                    cov = (cov as f32 * (0.5 - inside).clamp(0.0, 1.0)) as u32;
                 }
-                color = mix(color, over & 0xFF_FFFF, cover + (cover >> 7));
-                opaque = opaque + (255 - opaque) * cover / 255;
+                if cov == 255 {
+                    color = over & 0xFF_FFFF;
+                    opaque = 255;
+                } else if cov > 0 {
+                    color = mix(color, over & 0xFF_FFFF, cov + (cov >> 7));
+                    opaque = opaque + (255 - opaque) * cov / 255;
+                }
             }
-            // The corners of the whole, rounded: nothing outside the
-            // curve of them.
-            if outer > 0.0 {
-                let away = round_box(x as f32 + 0.5 - wide as f32 / 2.0, y as f32 + 0.5 - high as f32 / 2.0, wide as f32 / 2.0, high as f32 / 2.0, outer);
+            if outer > 0.0 && !(out_safe_y || (xf - outer_hw).abs() <= outer_safe_w) {
+                let away = round_box(xf - outer_hw, yf - outer_hh, outer_hw, outer_hh, outer);
                 opaque = (opaque as f32 * (0.5 - away).clamp(0.0, 1.0)) as u32;
             }
-            *pixel = opaque << 24 | color;
+            pixel.write(opaque << 24 | color);
         }
     });
+    // SAFETY: every element of `spare_capacity_mut()[..len]` was initialized above.
+    unsafe { out.set_len(len); }
     (wide, high, out)
 }
 
@@ -541,14 +701,34 @@ pub fn open(bytes: &[u8]) -> Option<Photo> {
         let (each, wide) = (info.color_type.samples(), info.width as usize);
         let mut pixels = vec![0u32; wide * info.height as usize];
         if wide > 0 {
-            pixels.par_chunks_mut(wide).zip(data[..info.buffer_size()].par_chunks(wide * each)).for_each(|(row, from)| {
-                for (pixel, sample) in row.iter_mut().zip(from.chunks_exact(each)) {
-                    *pixel = match each {
-                        1 | 2 => u32::from(sample[0]) * 0x010101,
-                        _ => u32::from(sample[0]) << 16 | u32::from(sample[1]) << 8 | u32::from(sample[2]),
-                    };
-                }
-            });
+            let src = &data[..info.buffer_size()];
+            match each {
+                1 => pixels.par_chunks_mut(wide).zip(src.par_chunks(wide)).for_each(|(row, from)| {
+                    for (pixel, &g) in row.iter_mut().zip(from) {
+                        *pixel = u32::from(g) * 0x010101;
+                    }
+                }),
+                2 => pixels.par_chunks_mut(wide).zip(src.par_chunks(wide * 2)).for_each(|(row, from)| {
+                    for (pixel, s) in row.iter_mut().zip(from.chunks_exact(2)) {
+                        *pixel = u32::from(s[0]) * 0x010101;
+                    }
+                }),
+                3 => pixels.par_chunks_mut(wide).zip(src.par_chunks(wide * 3)).for_each(|(row, from)| {
+                    for (pixel, s) in row.iter_mut().zip(from.chunks_exact(3)) {
+                        *pixel = u32::from(s[0]) << 16 | u32::from(s[1]) << 8 | u32::from(s[2]);
+                    }
+                }),
+                4 => pixels.par_chunks_mut(wide).zip(src.par_chunks(wide * 4)).for_each(|(row, from)| {
+                    for (pixel, s) in row.iter_mut().zip(from.chunks_exact(4)) {
+                        *pixel = u32::from(s[0]) << 16 | u32::from(s[1]) << 8 | u32::from(s[2]);
+                    }
+                }),
+                _ => pixels.par_chunks_mut(wide).zip(src.par_chunks(wide * each)).for_each(|(row, from)| {
+                    for (pixel, s) in row.iter_mut().zip(from.chunks_exact(each)) {
+                        *pixel = u32::from(s[0]) << 16 | u32::from(s[1]) << 8 | u32::from(s[2]);
+                    }
+                }),
+            }
         }
         return Some(Photo { width: info.width as i32, height: info.height as i32, pixels });
     }

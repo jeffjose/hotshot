@@ -356,13 +356,21 @@ pub fn between(from: u32, to: u32, along: f32) -> u32 {
     part(16) | part(8) | part(0)
 }
 
+/// Fast Euclidean distance `(x*x + y*y).sqrt()` for pixel-space coordinates,
+/// avoiding the libm `hypotf` call so LLVM can emit `sqrtss`/`vsqrtps`.
+#[inline(always)]
+fn hypot_fast(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
 /// How far along a gradient a point is, from 0 to 1, in a box `w` by `h`
 /// with the point counted from its middle: straight across at `angle`
 /// degrees as CSS has it, the line long enough to reach its corners; or
 /// round, out from the middle to the edge of the oval it holds.
+#[allow(dead_code)]
 pub fn along_gradient(x: f32, y: f32, w: f32, h: f32, angle: f32, radial: bool) -> f32 {
     if radial {
-        return (x / (w / 2.0).max(0.5)).hypot(y / (h / 2.0).max(0.5));
+        return hypot_fast(x / (w / 2.0).max(0.5), y / (h / 2.0).max(0.5));
     }
     let (sin, cos) = angle.to_radians().sin_cos();
     let length = (w * sin).abs() + (h * cos).abs();
@@ -1000,7 +1008,7 @@ impl Shape {
                 // others with.
                 let tag = match self.tool {
                     Tool::Rect => {
-                        let (_, _, _, (x, y, w, h)) = self.section_tag(text);
+                        let (x, y, w, h) = self.section_tag_rect(text);
                         Rect::new(x.floor() as i32 - 1, y.floor() as i32 - 1, w.ceil() as i32 + 3, h.ceil() as i32 + 3)
                     }
                     _ => self.extent(),
@@ -1948,10 +1956,64 @@ pub fn turned_around(place: Rect, about: Point, by: f32) -> Rect {
 /// How many straight lines a bent one is drawn as.
 const BENDS: usize = 48;
 
+/// A self-contained, `Send + Sync` mask rasterization job for parallel batch
+/// rendering of pure-mask shapes.
+pub enum PureMaskJob {
+    Outline { outline: Outline, bounds: Rect, grow: f32, color: u32, amount: u32, multiply: bool },
+    Inks { bounds: Rect, inks: Vec<Ink>, color: u32, amount: u32, multiply: bool },
+    FillPath { bounds: Rect, path: Vec<Point>, color: u32, amount: u32 },
+    PenStrokes { bounds: Rect, strokes: Vec<(Point, Point, f32)>, color: u32, amount: u32 },
+    PenPlain { bounds: Rect, points: Vec<Point>, half: f32, color: u32, amount: u32 },
+}
+
+impl PureMaskJob {
+    #[inline]
+    pub fn bounds(&self) -> Rect {
+        match self {
+            PureMaskJob::Outline { bounds, .. }
+            | PureMaskJob::Inks { bounds, .. }
+            | PureMaskJob::FillPath { bounds, .. }
+            | PureMaskJob::PenStrokes { bounds, .. }
+            | PureMaskJob::PenPlain { bounds, .. } => *bounds,
+        }
+    }
+
+    pub fn run(&self) -> (Mask, u32, u32, bool) {
+        match self {
+            PureMaskJob::Outline { outline, bounds, grow, color, amount, multiply } => {
+                (outline.rasterize(*bounds, *grow), *color, *amount, *multiply)
+            }
+            PureMaskJob::Inks { bounds, inks, color, amount, multiply } => {
+                (lay_inks(*bounds, inks), *color, *amount, *multiply)
+            }
+            PureMaskJob::FillPath { bounds, path, color, amount } => {
+                (fill_path(*bounds, path), *color, *amount, false)
+            }
+            PureMaskJob::PenStrokes { bounds, strokes, color, amount } => {
+                let mut mask = Mask { bounds: *bounds, alpha: vec![0; bounds.w as usize * bounds.h as usize] };
+                for &(a, b, half) in strokes {
+                    stamp(&mut mask, a, b, half);
+                }
+                (mask, *color, *amount, false)
+            }
+            PureMaskJob::PenPlain { bounds, points, half, color, amount } => {
+                let mut mask = Mask { bounds: *bounds, alpha: vec![0; bounds.w as usize * bounds.h as usize] };
+                if points.len() == 1 {
+                    stamp(&mut mask, points[0], points[0], *half);
+                }
+                for pair in points.windows(2) {
+                    stamp(&mut mask, pair[0], pair[1], *half);
+                }
+                (mask, *color, *amount, false)
+            }
+        }
+    }
+}
+
 /// The few numbers a shape's outline is worked out from, apart from the
 /// shape, so that every core can be at it.
 #[derive(Clone, Copy)]
-struct Outline {
+pub struct Outline {
     tool: Tool,
     a: Point,
     b: Point,
@@ -1983,7 +2045,7 @@ impl Outline {
     fn shaft(&self, p: Point, from: Point, to: Point) -> f32 {
         let half = self.stroke / 2.0;
         let solid = segment(p, from, to) - half;
-        let length = (to.0 - from.0).hypot(to.1 - from.1);
+        let length = hypot_fast(to.0 - from.0, to.1 - from.1);
         if !(self.dashed || self.dotted) || length < 1.0 {
             return solid;
         }
@@ -2005,22 +2067,29 @@ impl Outline {
     /// and its dashes counted along all of them.
     fn bent(&self, p: Point, curve: &[Point; BENDS + 1], trim: (f32, f32)) -> f32 {
         let half = self.stroke / 2.0;
-        let lengths = curve.windows(2).map(|pair| (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1));
-        let whole: f32 = lengths.clone().sum();
+        let mut lengths = [0.0f32; BENDS];
+        let mut whole = 0.0f32;
+        for i in 0..BENDS {
+            let l = hypot_fast(curve[i + 1].0 - curve[i].0, curve[i + 1].1 - curve[i].1);
+            lengths[i] = l;
+            whole += l;
+        }
         let (first, last) = (trim.0.min(whole / 2.0), whole - trim.1.min(whole / 2.0));
         let (dash, gap) = (self.stroke * 2.5 + 4.0, self.stroke * 2.0 + 3.0);
         let (mut nearest, mut gone) = (f32::MAX, 0.0f32);
-        for (pair, length) in curve.windows(2).zip(lengths) {
+        for i in 0..BENDS {
+            let length = lengths[i];
             let (begins, ends) = (gone, gone + length);
             gone = ends;
             if ends <= first || begins >= last || length <= 0.0 {
                 continue;
             }
-            // As much of this one as is not under a head.
-            let at = |along: f32| (pair[0].0 + (pair[1].0 - pair[0].0) * along / length, pair[0].1 + (pair[1].1 - pair[0].1) * along / length);
+            let (p0, p1) = (curve[i], curve[i + 1]);
+            let inv = 1.0 / length;
+            let at = |along: f32| (p0.0 + (p1.0 - p0.0) * along * inv, p0.1 + (p1.1 - p0.1) * along * inv);
             let (from, to) = (at((first - begins).max(0.0)), at((last - begins).min(length)));
             let mut far = segment(p, from, to) - half;
-            let run = (to.0 - from.0).hypot(to.1 - from.1).max(1e-3);
+            let run = hypot_fast(to.0 - from.0, to.1 - from.1).max(1e-3);
             if self.dotted {
                 let along = ((p.0 - from.0) * (to.0 - from.0) + (p.1 - from.1) * (to.1 - from.1)) / run;
                 let across = ((p.0 - from.0) * (to.1 - from.1) - (p.1 - from.1) * (to.0 - from.0)).abs() / run;
@@ -2042,7 +2111,7 @@ impl Outline {
     fn dot(&self, across: f32, along: f32, offset: f32, length: f32) -> f32 {
         let gap = self.stroke * 2.2 + 2.0;
         let nearest = (((along + offset) / gap).round() * gap - offset).clamp(0.0, length);
-        across.hypot(along - nearest) - self.stroke / 2.0
+        hypot_fast(across, along - nearest) - self.stroke / 2.0
     }
 
     /// How far a point is from the head at one end of a line, of the
@@ -2058,10 +2127,10 @@ impl Outline {
         match style {
             OPEN_HEAD => (segment(p, tip, side(base, wide)).min(segment(p, tip, side(base, -wide))) - half, half),
             HOLLOW_HEAD => (triangle(p, tip, side(base, wide), side(base, -wide)).abs() - half, head),
-            DOT_HEAD => ((p.0 - tip.0).hypot(p.1 - tip.1) - wide * 0.75, 0.0),
+            DOT_HEAD => (hypot_fast(p.0 - tip.0, p.1 - tip.1) - wide * 0.75, 0.0),
             RING_HEAD => {
                 let (radius, middle) = (wide * 0.75, back(wide * 0.75));
-                (((p.0 - middle.0).hypot(p.1 - middle.1) - radius).abs() - half, 2.0 * radius)
+                ((hypot_fast(p.0 - middle.0, p.1 - middle.1) - radius).abs() - half, 2.0 * radius)
             }
             DIAMOND_HEAD => {
                 let (middle, far) = (back(head * 0.55), back(head * 1.1));
@@ -2098,7 +2167,7 @@ impl Outline {
                 }
                 if ring {
                     let (radius, middle) = (spread * 0.55, back(long * 0.95 + spread * 0.55));
-                    near = near.min(((p.0 - middle.0).hypot(p.1 - middle.1) - radius).abs());
+                    near = near.min((hypot_fast(p.0 - middle.0, p.1 - middle.1) - radius).abs());
                     // The line on to the end, the other side of the ring.
                     near = near.min(segment(p, tip, back(long * 0.95)));
                     return (near - half, long * 0.95 + spread * 1.1);
@@ -2125,17 +2194,15 @@ impl Outline {
         match self.tool {
             Tool::Line | Tool::Arrow => {
                 let p = (x, y);
-                // The way the line goes as it comes to each end: bent,
-                // from a head's length back along it.
                 let way = |tip: Point, from: Point| {
-                    let length = (tip.0 - from.0).hypot(tip.1 - from.1).max(1e-3);
+                    let length = hypot_fast(tip.0 - from.0, tip.1 - from.1).max(1e-3);
                     ((tip.0 - from.0) / length, (tip.1 - from.1) / length)
                 };
                 let (to_b, to_a) = match self.curve {
                     Some(_) => (way(b, self.backs[1]), way(a, self.backs[0])),
                     None => (way(b, a), way(a, b)),
                 };
-                let length = (b.0 - a.0).hypot(b.1 - a.1);
+                let length = hypot_fast(b.0 - a.0, b.1 - a.1);
                 if self.curve.is_none() && length < 0.5 {
                     return self.shaft(p, a, b);
                 }
@@ -2203,8 +2270,8 @@ impl Outline {
             }
             Tool::Counter => {
                 let radius = self.disc;
-                let disc = (x - a.0).hypot(y - a.1) - radius;
-                let length = (b.0 - a.0).hypot(b.1 - a.1);
+                let disc = hypot_fast(x - a.0, y - a.1) - radius;
+                let length = hypot_fast(b.0 - a.0, b.1 - a.1);
                 if length < radius * 1.4 {
                     return disc;
                 }
@@ -2215,6 +2282,406 @@ impl Outline {
             }
             _ => f32::MAX,
         }
+    }
+
+    /// Rasterizes this outline (grown outward by `grow` pixels) over `bounds`.
+    /// Uses exact scanline fast paths for common axis-aligned rects, ellipses,
+    /// and solid straight/bent lines & arrows, falling back to `covered()`.
+    fn rasterize(&self, bounds: Rect, grow: f32) -> Mask {
+        let (w, h) = (bounds.w.max(0) as usize, bounds.h.max(0) as usize);
+        if w == 0 || h == 0 {
+            return Mask { bounds, alpha: Vec::new() };
+        }
+        if self.angle == 0.0 && !self.dashed && !self.dotted {
+            match self.tool {
+                Tool::Rect => return self.rasterize_rect(bounds, grow),
+                Tool::Ellipse => return self.rasterize_ellipse(bounds, grow),
+                Tool::Line | Tool::Arrow => return self.rasterize_line(bounds, grow),
+                _ => {}
+            }
+        }
+        if self.angle != 0.0 {
+            let (sin, cos) = (-self.angle).sin_cos();
+            let about = self.about;
+            let flat = Outline { angle: 0.0, ..*self };
+            return covered(bounds, move |x, y| {
+                let (dx, dy) = (x - about.0, y - about.1);
+                flat.distance(about.0 + dx * cos - dy * sin, about.1 + dx * sin + dy * cos) - grow
+            });
+        }
+        let outline = *self;
+        covered(bounds, move |x, y| outline.distance(x, y) - grow)
+    }
+
+    /// Exact fast rasterizer for axis-aligned solid rectangles (filled or stroked).
+    fn rasterize_rect(&self, bounds: Rect, grow: f32) -> Mask {
+        let width = bounds.w as usize;
+        let height = bounds.h as usize;
+        let mut alpha = vec![0u8; width * height];
+        let (a, b) = (self.a, self.b);
+        let (left, top, rw, rh) = (a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
+        let (hw, hh) = (rw * 0.5, rh * 0.5);
+        let (cx, cy) = (left + hw, top + hh);
+        let half = self.stroke * 0.5;
+        let radii = self.radii.map(|r| r.min(hw).min(hh).max(0.0));
+        let bx = bounds.x;
+        let by = bounds.y;
+        let wi = bounds.w;
+
+        if self.filled {
+            let pad = half + grow;
+            let eff_hw = hw + pad;
+            let eff_hh = hh + pad;
+            let row_fn = |(row, line): (usize, &mut [u8])| {
+                let py = (by + row as i32) as f32 + 0.5 - cy;
+                let ay = py.abs();
+                if ay > eff_hh + 0.5 {
+                    return;
+                }
+                let (rl, rr) = if py < 0.0 { (radii[0], radii[1]) } else { (radii[3], radii[2]) };
+                let x_out_l = ((cx - eff_hw - 1.0).floor() as i32 - bx).clamp(0, wi) as usize;
+                let x_out_r = ((cx + eff_hw + 1.0).ceil() as i32 - bx).clamp(x_out_l as i32, wi) as usize;
+                if x_out_l >= x_out_r {
+                    return;
+                }
+                // Regions where corners curve (only when ay > hh - r).
+                let left_end = if ay > hh - rl {
+                    ((cx - (hw - rl)).ceil() as i32 - bx).clamp(x_out_l as i32, x_out_r as i32) as usize
+                } else {
+                    ((cx - eff_hw + 1.0).ceil() as i32 - bx).clamp(x_out_l as i32, x_out_r as i32) as usize
+                };
+                let right_start = if ay > hh - rr {
+                    ((cx + (hw - rr)).floor() as i32 - bx).clamp(left_end as i32, x_out_r as i32) as usize
+                } else {
+                    ((cx + eff_hw - 1.0).floor() as i32 - bx).clamp(left_end as i32, x_out_r as i32) as usize
+                };
+                for col in x_out_l..left_end {
+                    let px = (bx + col as i32) as f32 + 0.5 - cx;
+                    let r = if px < 0.0 { rl } else { rr };
+                    let far = round_box(px, py, hw, hh, r) - pad;
+                    line[col] = ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8;
+                }
+                if left_end < right_start {
+                    let far = ay - eff_hh;
+                    let val = ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8;
+                    if val > 0 {
+                        line[left_end..right_start].fill(val);
+                    }
+                }
+                for col in right_start..x_out_r {
+                    let px = (bx + col as i32) as f32 + 0.5 - cx;
+                    let r = if px < 0.0 { rl } else { rr };
+                    let far = round_box(px, py, hw, hh, r) - pad;
+                    line[col] = ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            };
+            if alpha.len() >= 1 << 15 {
+                alpha.par_chunks_mut(width).enumerate().for_each(row_fn);
+            } else {
+                alpha.chunks_mut(width).enumerate().for_each(row_fn);
+            }
+            return Mask { bounds, alpha };
+        }
+
+        // Stroked rectangle (solid border).
+        let eff_half = half + grow;
+        let shift = match self.edge {
+            INSIDE => half,
+            OUTSIDE => -half,
+            _ => 0.0,
+        };
+        let out_reach = eff_half - shift + 0.5;
+        let in_reach = eff_half + shift + 0.5;
+        let eval = |px: f32, py: f32, r: f32| -> u8 {
+            let inside = round_box(px, py, hw, hh, r);
+            let far = (inside + shift).abs() - eff_half;
+            ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8
+        };
+        let row_fn = |(row, line): (usize, &mut [u8])| {
+            let py = (by + row as i32) as f32 + 0.5 - cy;
+            let ay = py.abs();
+            if ay > hh + out_reach + 0.5 {
+                return;
+            }
+            let (rl, rr) = if py < 0.0 { (radii[0], radii[1]) } else { (radii[3], radii[2]) };
+            let x_out_l = ((cx - hw - out_reach - 1.0).floor() as i32 - bx).clamp(0, wi) as usize;
+            let x_out_r = ((cx + hw + out_reach + 1.0).ceil() as i32 - bx).clamp(x_out_l as i32, wi) as usize;
+            if x_out_l >= x_out_r {
+                return;
+            }
+            let corner_l = rl.max(in_reach + 1.0);
+            let corner_r = rr.max(in_reach + 1.0);
+            let mid_l = ((cx - (hw - corner_l)).ceil() as i32 - bx).clamp(x_out_l as i32, x_out_r as i32) as usize;
+            let mid_r = ((cx + (hw - corner_r)).floor() as i32 - bx).clamp(mid_l as i32, x_out_r as i32) as usize;
+            for col in x_out_l..mid_l {
+                let px = (bx + col as i32) as f32 + 0.5 - cx;
+                line[col] = eval(px, py, if px < 0.0 { rl } else { rr });
+            }
+            if mid_l < mid_r {
+                // Strictly inside horizontal straight band: distance depends only on ay.
+                if ay >= hh - in_reach - 0.5 {
+                    let far = (ay - hh + shift).abs() - eff_half;
+                    let val = ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8;
+                    if val > 0 {
+                        line[mid_l..mid_r].fill(val);
+                    }
+                }
+                // Otherwise hollow interior: stays 0!
+            }
+            for col in mid_r..x_out_r {
+                let px = (bx + col as i32) as f32 + 0.5 - cx;
+                line[col] = eval(px, py, if px < 0.0 { rl } else { rr });
+            }
+        };
+        if alpha.len() >= 1 << 15 {
+            alpha.par_chunks_mut(width).enumerate().for_each(row_fn);
+        } else {
+            alpha.chunks_mut(width).enumerate().for_each(row_fn);
+        }
+        Mask { bounds, alpha }
+    }
+
+    /// Exact fast rasterizer for axis-aligned solid ellipses (filled or stroked).
+    fn rasterize_ellipse(&self, bounds: Rect, grow: f32) -> Mask {
+        let width = bounds.w as usize;
+        let height = bounds.h as usize;
+        let mut alpha = vec![0u8; width * height];
+        let (a, b) = (self.a, self.b);
+        let (left, top, rw, rh) = (a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
+        let (hw, hh) = (rw * 0.5, rh * 0.5);
+        let (cx, cy) = (left + hw, top + hh);
+        let (rx, ry) = (hw.max(0.5), hh.max(0.5));
+        let (inv_rx, inv_ry) = (1.0 / rx, 1.0 / ry);
+        let (inv_rx2, inv_ry2) = (inv_rx * inv_rx, inv_ry * inv_ry);
+        let min_r = rx.min(ry);
+        let half = self.stroke * 0.5;
+        let eff_half = half + grow;
+        let filled = self.filled;
+        let shift = match self.edge {
+            INSIDE => half,
+            OUTSIDE => -half,
+            _ => 0.0,
+        };
+        let pad_out = if filled { eff_half + 1.0 } else { (eff_half - shift).max(0.0) + 1.0 };
+        let pad_in = if filled { (0.5 - eff_half).max(0.0) + 1.0 } else { eff_half + shift + 1.0 };
+        let k_in = 1.0 - pad_in / min_r;
+        let k_in2 = if k_in > 0.0 { k_in * k_in } else { -1.0 };
+        let bx = bounds.x;
+        let by = bounds.y;
+        let wi = bounds.w;
+
+        let eval = |px: f32, y_nr2: f32, y_sl2: f32| -> u8 {
+            let x_nr = px * inv_rx;
+            let outward = (x_nr * x_nr + y_nr2).sqrt();
+            let x_sl = px * inv_rx2;
+            let slope = (x_sl * x_sl + y_sl2).sqrt();
+            let inside = if slope < 1e-6 { -min_r } else { outward * (outward - 1.0) / slope };
+            let far = if filled { inside - eff_half } else { (inside + shift).abs() - eff_half };
+            ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8
+        };
+
+        let row_fn = |(row, line): (usize, &mut [u8])| {
+            let py = (by + row as i32) as f32 + 0.5 - cy;
+            let ay = py.abs();
+            if ay > ry + pad_out + 0.5 {
+                return;
+            }
+            let y_clamped = (ay - pad_out).max(0.0) * inv_ry;
+            let x_outer = if y_clamped >= 1.0 { pad_out } else { rx * (1.0 - y_clamped * y_clamped).sqrt() + pad_out };
+            let x_out_l = ((cx - x_outer - 1.0).floor() as i32 - bx).clamp(0, wi) as usize;
+            let x_out_r = ((cx + x_outer + 1.0).ceil() as i32 - bx).clamp(x_out_l as i32, wi) as usize;
+            if x_out_l >= x_out_r {
+                return;
+            }
+            let y_nr = py * inv_ry;
+            let y_nr2 = y_nr * y_nr;
+            let y_sl = py * inv_ry2;
+            let y_sl2 = y_sl * y_sl;
+            if k_in2 > 0.0 && y_nr2 < k_in2 {
+                let x_in = rx * (k_in2 - y_nr2).sqrt();
+                let in_l = ((cx - x_in).ceil() as i32 - bx).clamp(x_out_l as i32, x_out_r as i32) as usize;
+                let in_r = ((cx + x_in).floor() as i32 - bx).clamp(in_l as i32, x_out_r as i32) as usize;
+                for col in x_out_l..in_l {
+                    line[col] = eval((bx + col as i32) as f32 + 0.5 - cx, y_nr2, y_sl2);
+                }
+                if filled && in_l < in_r {
+                    line[in_l..in_r].fill(255);
+                }
+                for col in in_r..x_out_r {
+                    line[col] = eval((bx + col as i32) as f32 + 0.5 - cx, y_nr2, y_sl2);
+                }
+            } else {
+                for col in x_out_l..x_out_r {
+                    line[col] = eval((bx + col as i32) as f32 + 0.5 - cx, y_nr2, y_sl2);
+                }
+            }
+        };
+        if alpha.len() >= 1 << 15 {
+            alpha.par_chunks_mut(width).enumerate().for_each(row_fn);
+        } else {
+            alpha.chunks_mut(width).enumerate().for_each(row_fn);
+        }
+        Mask { bounds, alpha }
+    }
+
+    /// Exact fast rasterizer for solid straight or bent lines & arrows:
+    /// stamps each shaft segment only over its tight capsule x-span and
+    /// each active head only over its tight bounding box.
+    fn rasterize_line(&self, bounds: Rect, grow: f32) -> Mask {
+        let mut mask = Mask { bounds, alpha: vec![0u8; bounds.w as usize * bounds.h as usize] };
+        let (a, b) = (self.a, self.b);
+        let half = self.stroke * 0.5 + grow;
+        let way = |tip: Point, from: Point| {
+            let length = hypot_fast(tip.0 - from.0, tip.1 - from.1).max(1e-3);
+            ((tip.0 - from.0) / length, (tip.1 - from.1) / length)
+        };
+        let (to_b, to_a) = match self.curve {
+            Some(_) => (way(b, self.backs[1]), way(a, self.backs[0])),
+            None => (way(b, a), way(a, b)),
+        };
+        if self.curve.is_none() && hypot_fast(b.0 - a.0, b.1 - a.1) < 0.5 {
+            stamp_weighted(&mut mask, a, b, half, 1.0);
+            return mask;
+        }
+        let mut trim = (0.0f32, 0.0f32);
+        let (head_len, head_wide) = self.head;
+        for (end, tip, dir) in [(1usize, b, to_b), (0usize, a, to_a)] {
+            if !self.heads[end] {
+                continue;
+            }
+            let style = self.ends[end];
+            let (dx, dy) = dir;
+            let back = |by: f32| (tip.0 - dx * by, tip.1 - dy * by);
+            let side = |at: Point, by: f32| (at.0 - dy * by, at.1 + dx * by);
+            // Fast tight bounding box + precomputed vertices for the common filled/open/hollow triangle heads.
+            if matches!(style, FILLED_HEAD | OPEN_HEAD | HOLLOW_HEAD) {
+                let base = back(head_len);
+                let w1 = side(base, head_wide);
+                let w2 = side(base, -head_wide);
+                let cut = match style {
+                    OPEN_HEAD => self.stroke * 0.5,
+                    HOLLOW_HEAD => head_len,
+                    _ => head_len * 0.8,
+                };
+                if end == 1 { trim.1 = cut } else { trim.0 = cut }
+                let pad = match style {
+                    FILLED_HEAD => 1.6 + grow,
+                    _ => half + 1.5,
+                };
+                let min_x = tip.0.min(w1.0).min(w2.0) - pad;
+                let max_x = tip.0.max(w1.0).max(w2.0) + pad;
+                let min_y = tip.1.min(w1.1).min(w2.1) - pad;
+                let max_y = tip.1.max(w1.1).max(w2.1) + pad;
+                let box_rect = Rect::new(
+                    min_x.floor() as i32,
+                    min_y.floor() as i32,
+                    (max_x.ceil() - min_x.floor()) as i32 + 1,
+                    (max_y.ceil() - min_y.floor()) as i32 + 1,
+                ).intersect(bounds);
+                if box_rect.is_empty() {
+                    continue;
+                }
+                if style == OPEN_HEAD {
+                    stamp_weighted(&mut mask, tip, w1, half, 1.0);
+                    stamp_weighted(&mut mask, tip, w2, half, 1.0);
+                } else {
+                    // Precompute triangle edge vectors and inverse lengths once per arrowhead.
+                    let (e0x, e0y) = (w1.0 - tip.0, w1.1 - tip.1);
+                    let (e1x, e1y) = (w2.0 - w1.0, w2.1 - w1.1);
+                    let (e2x, e2y) = (tip.0 - w2.0, tip.1 - w2.1);
+                    let inv0 = 1.0 / (e0x * e0x + e0y * e0y).max(1e-6);
+                    let inv1 = 1.0 / (e1x * e1x + e1y * e1y).max(1e-6);
+                    let inv2 = 1.0 / (e2x * e2x + e2y * e2y).max(1e-6);
+                    let turn = ((w1.0 - tip.0) * (tip.1 - w2.1) - (w1.1 - tip.1) * (tip.0 - w2.0)).signum();
+                    let hollow = style == HOLLOW_HEAD;
+                    for y in box_rect.y..box_rect.bottom() {
+                        let py = y as f32 + 0.5;
+                        let row = &mut mask.alpha[((y - bounds.y) * bounds.w + box_rect.x - bounds.x) as usize..][..box_rect.w as usize];
+                        for (col, cover) in row.iter_mut().enumerate() {
+                            let px = (box_rect.x + col as i32) as f32 + 0.5;
+                            let (v0x, v0y) = (px - tip.0, py - tip.1);
+                            let a0 = ((v0x * e0x + v0y * e0y) * inv0).clamp(0.0, 1.0);
+                            let (q0x, q0y) = (v0x - e0x * a0, v0y - e0y * a0);
+                            let d0 = q0x * q0x + q0y * q0y;
+                            let s0 = turn * (v0x * e0y - v0y * e0x);
+
+                            let (v1x, v1y) = (px - w1.0, py - w1.1);
+                            let a1 = ((v1x * e1x + v1y * e1y) * inv1).clamp(0.0, 1.0);
+                            let (q1x, q1y) = (v1x - e1x * a1, v1y - e1y * a1);
+                            let d1 = q1x * q1x + q1y * q1y;
+                            let s1 = turn * (v1x * e1y - v1y * e1x);
+
+                            let (v2x, v2y) = (px - w2.0, py - w2.1);
+                            let a2 = ((v2x * e2x + v2y * e2y) * inv2).clamp(0.0, 1.0);
+                            let (q2x, q2y) = (v2x - e2x * a2, v2y - e2y * a2);
+                            let d2 = q2x * q2x + q2y * q2y;
+                            let s2 = turn * (v2x * e2y - v2y * e2x);
+
+                            let nearest = d0.min(d1).min(d2).sqrt();
+                            let within = s0.min(s1).min(s2);
+                            let tri = -nearest * within.signum();
+                            let far = if hollow { tri.abs() - half } else { tri - 0.6 - grow };
+                            let c = ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8;
+                            if c > *cover {
+                                *cover = c;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let (_, cut) = self.tip(tip, style, tip, dir);
+            if end == 1 { trim.1 = cut } else { trim.0 = cut }
+            let head_reach = head_len.max(head_wide) * 2.5 + half + 3.0;
+            let box_rect = Rect::new(
+                (tip.0 - head_reach).floor() as i32,
+                (tip.1 - head_reach).floor() as i32,
+                (head_reach * 2.0).ceil() as i32 + 1,
+                (head_reach * 2.0).ceil() as i32 + 1,
+            ).intersect(bounds);
+            for y in box_rect.y..box_rect.bottom() {
+                let py = y as f32 + 0.5;
+                let row = &mut mask.alpha[((y - bounds.y) * bounds.w + box_rect.x - bounds.x) as usize..][..box_rect.w as usize];
+                for (col, cover) in row.iter_mut().enumerate() {
+                    let px = (box_rect.x + col as i32) as f32 + 0.5;
+                    let (far, _) = self.tip((px, py), style, tip, dir);
+                    let c = ((0.5 - (far - grow)).clamp(0.0, 1.0) * 255.0) as u8;
+                    if c > *cover {
+                        *cover = c;
+                    }
+                }
+            }
+        }
+        match &self.curve {
+            None => {
+                let (dx, dy) = to_b;
+                stamp_weighted(&mut mask, (a.0 + dx * trim.0, a.1 + dy * trim.0), (b.0 - dx * trim.1, b.1 - dy * trim.1), half, 1.0);
+            }
+            Some(curve) => {
+                let mut lengths = [0.0f32; BENDS];
+                let mut whole = 0.0f32;
+                for i in 0..BENDS {
+                    let l = hypot_fast(curve[i + 1].0 - curve[i].0, curve[i + 1].1 - curve[i].1);
+                    lengths[i] = l;
+                    whole += l;
+                }
+                let (first, last) = (trim.0.min(whole * 0.5), whole - trim.1.min(whole * 0.5));
+                let mut gone = 0.0f32;
+                for i in 0..BENDS {
+                    let length = lengths[i];
+                    let (begins, ends) = (gone, gone + length);
+                    gone = ends;
+                    if ends <= first || begins >= last || length <= 0.0 {
+                        continue;
+                    }
+                    let (p0, p1) = (curve[i], curve[i + 1]);
+                    let inv = 1.0 / length;
+                    let at = |along: f32| (p0.0 + (p1.0 - p0.0) * along * inv, p0.1 + (p1.1 - p0.1) * along * inv);
+                    stamp_weighted(&mut mask, at((first - begins).max(0.0)), at((last - begins).min(length)), half, 1.0);
+                }
+            }
+        }
+        mask
     }
 }
 
@@ -2256,7 +2723,7 @@ impl Shape {
             }
             _ => {
                 let outline = self.outline();
-                covered(bounds, move |x, y| outline.distance(x, y))
+                outline.rasterize(bounds, 0.0)
             }
         };
         made(started, &MASKS_MADE, bounds);
@@ -2284,7 +2751,7 @@ impl Shape {
             }
             false => {
                 let outline = self.outline();
-                covered(bounds, move |x, y| outline.distance(x, y) - grow)
+                outline.rasterize(bounds, grow)
             }
         };
         let mask = Rc::new(mask);
@@ -2722,7 +3189,7 @@ impl Shape {
             (false, Some(path)) => Rc::new(fill_path(bounds, &path)),
             (false, None) => {
                 let outline = Outline { filled: true, stroke: 0.0, ..self.outline() };
-                Rc::new(covered(bounds, move |x, y| outline.distance(x, y)))
+                Rc::new(outline.rasterize(bounds, 0.0))
             }
         };
         made(started, &FILLS_MADE, bounds);
@@ -2742,6 +3209,11 @@ impl Shape {
         let centre = (x + w / 2.0, y + h / 2.0);
         let (sin, cos) = (-self.angle).sin_cos();
         let (from, to) = (self.fill, gradient.to);
+        let (gsin, gcos) = gradient.angle.to_radians().sin_cos();
+        let glength = ((w * gsin).abs() + (h * gcos).abs()).max(1.0);
+        let inv_hw = 1.0 / (w * 0.5).max(0.5);
+        let inv_hh = 1.0 / (h * 0.5).max(0.5);
+        let radial = gradient.radial;
         canvas.mask_painted(mask, opacity, move |px, py| {
             // The pixel's middle, from the box's, turned back square.
             let (dx, dy) = (px as f32 + 0.5 - centre.0, py as f32 + 0.5 - centre.1);
@@ -2749,8 +3221,129 @@ impl Shape {
             // A little unevenness, less than a step of color, so that a
             // wide gradient shows no bands.
             let noise = (((px * 7 + py * 13).rem_euclid(16)) as f32 / 16.0 - 0.5) / 255.0;
-            between(from, to, along_gradient(lx, ly, w, h, gradient.angle, gradient.radial) + noise)
+            let along = if radial {
+                hypot_fast(lx * inv_hw, ly * inv_hh)
+            } else {
+                (lx * gsin - ly * gcos) / glength + 0.5
+            };
+            between(from, to, along + noise)
         });
+    }
+
+    /// Whether this shape draws a label (text, status dot, or vote dots) after its body.
+    pub fn has_label(&self) -> bool {
+        matches!(self.tool, Tool::Rect | Tool::Ellipse | Tool::Arrow | Tool::Line)
+            && (!self.text.is_empty() || (1..=3).contains(&self.status) || self.votes > 0)
+    }
+
+    /// Whether this shape's body can be rasterized purely into `(Mask, color, opacity, multiply)`
+    /// jobs (possibly followed by `draw_label_only` if `has_label()` is true).
+    pub fn is_pure_mask_body(&self) -> bool {
+        self.shadow.is_none()
+            && !self.has_form()
+            && !self.hatch
+            && self.gradient.is_none()
+            && self.stamps.is_empty()
+            && matches!(self.tool, Tool::Rect | Tool::Ellipse | Tool::Arrow | Tool::Line | Tool::Pen | Tool::Marker)
+    }
+
+    /// Whether this shape can be rasterized purely into `(Mask, color, opacity, multiply)`
+    /// layers without needing `&mut Text`, gradients, hatching, shadows, or special forms:
+    /// used by `Doc::render_between_into` to rasterize & composite batches in parallel.
+    #[allow(dead_code)]
+    pub fn is_pure_mask(&self) -> bool {
+        self.is_pure_mask_body() && !self.has_label()
+    }
+
+    /// Collects `Send + Sync` rasterization jobs for this pure-mask shape
+    /// clipped to `clip`, ready to run in parallel across cores.
+    pub fn push_pure_mask_jobs(&self, clip: Rect, out: &mut Vec<PureMaskJob>) {
+        let clip_pad = clip.inflate(2);
+        let bounds_for = |raw: Rect| raw.intersect(clip_pad);
+        let push_main = |out: &mut Vec<PureMaskJob>, color: u32, amount: u32, multiply: bool| {
+            let amount = amount.min(256);
+            if amount == 0 {
+                return;
+            }
+            let raw = match self.tool {
+                Tool::Rect | Tool::Ellipse if self.angle != 0.0 => turned_around(self.extent(), self.centre_of_frame(), self.angle),
+                _ => self.extent(),
+            };
+            let bounds = bounds_for(raw);
+            if bounds.is_empty() {
+                return;
+            }
+            let job = match self.tool {
+                _ if self.sketched() => PureMaskJob::Inks { bounds, inks: self.sketch_strokes(), color, amount, multiply },
+                Tool::Pen if self.sketch => PureMaskJob::PenStrokes { bounds, strokes: self.pen_strokes(), color, amount },
+                Tool::Marker if self.highlighter => PureMaskJob::Inks { bounds, inks: vec![self.marker_ink()], color, amount, multiply },
+                Tool::Pen | Tool::Marker => PureMaskJob::PenPlain { bounds, points: self.points.clone(), half: self.line_width() / 2.0, color, amount },
+                _ => PureMaskJob::Outline { outline: self.outline(), bounds, grow: 0.0, color, amount, multiply },
+            };
+            out.push(job);
+        };
+        let push_inside = |out: &mut Vec<PureMaskJob>, color: u32, amount: u32| {
+            let amount = amount.min(256);
+            if amount == 0 {
+                return;
+            }
+            let raw = match self.angle {
+                0.0 => self.extent(),
+                angle => turned_around(self.extent(), self.centre_of_frame(), angle),
+            };
+            let bounds = bounds_for(raw);
+            if bounds.is_empty() {
+                return;
+            }
+            let job = match self.sketch_fill() {
+                Some(path) => PureMaskJob::FillPath { bounds, path, color, amount },
+                None => PureMaskJob::Outline { outline: Outline { filled: true, stroke: 0.0, ..self.outline() }, bounds, grow: 0.0, color, amount, multiply: false },
+            };
+            out.push(job);
+        };
+        let push_halo = |out: &mut Vec<PureMaskJob>, amount: u32| {
+            let amount = amount.min(256);
+            if amount == 0 {
+                return;
+            }
+            let grow = self.halo_width();
+            let bounds = bounds_for(self.extent());
+            if bounds.is_empty() {
+                return;
+            }
+            let job = match self.sketched() {
+                true => {
+                    let mut wide = self.clone();
+                    (wide.stroke, wide.halo) = (self.stroke + 2.0 * grow, false);
+                    PureMaskJob::Inks { bounds, inks: wide.sketch_strokes(), color: 0xFFFFFF, amount, multiply: false }
+                }
+                false => PureMaskJob::Outline { outline: self.outline(), bounds, grow, color: 0xFFFFFF, amount, multiply: false },
+            };
+            out.push(job);
+        };
+        match self.tool {
+            Tool::Marker if self.highlighter && self.paper == 0 => push_main(out, self.color, HIGHLIGHTER_OPACITY * self.opacity / 256, true),
+            Tool::Marker if self.highlighter => push_main(out, self.color, HIGHLIGHTER_DARK * self.opacity / 256, false),
+            Tool::Marker => push_main(out, self.color, MARKER_OPACITY * self.opacity / 256, false),
+            Tool::Rect | Tool::Ellipse => {
+                let fill_op = self.opacity * self.fill_opacity / 256;
+                if self.fill_apart() {
+                    push_inside(out, self.fill, fill_op);
+                }
+                match self.border || self.placeholder() {
+                    true => push_main(out, self.color, self.opacity, false),
+                    false if !self.sketch => push_main(out, self.fill, fill_op, false),
+                    false => {}
+                }
+            }
+            Tool::Line | Tool::Arrow => {
+                if self.halo {
+                    push_halo(out, self.opacity);
+                }
+                push_main(out, self.color, self.opacity, false);
+            }
+            _ => push_main(out, self.color, self.opacity, false),
+        }
     }
 
     pub fn draw(&self, canvas: &mut Canvas, text: &mut Text) {
@@ -3591,7 +4184,7 @@ pub(super) fn hatched(inside: &Mask, scale: f32, from: Point, pattern: u8, hand:
                                 (cx, cy) = (cx + jitter(column, row, 0x51) * step * 0.12, cy + jitter(column, row, 0x52) * step * 0.12);
                                 size *= 1.0 + 0.25 * jitter(column, row, 0x53);
                             }
-                            far = far.min((px - cx).hypot(py - cy) - size);
+                            far = far.min(hypot_fast(px - cx, py - cy) - size);
                         }
                     }
                     far
@@ -3625,7 +4218,7 @@ fn clear_round(mask: &mut Mask, (x, y, w, h): (f32, f32, f32, f32), radius: f32)
         for px in part.x..part.right() {
             // How far outside the rounded rectangle the pixel's middle is.
             let (dx, dy) = (((px as f32 + 0.5 - cx).abs() - (hw - radius)).max(0.0), ((py as f32 + 0.5 - cy).abs() - (hh - radius)).max(0.0));
-            let out = dx.hypot(dy) - radius;
+            let out = hypot_fast(dx, dy) - radius;
             let cell = &mut mask.alpha[((py - mask.bounds.y) * mask.bounds.w + px - mask.bounds.x) as usize];
             *cell = (f32::from(*cell) * (out + 0.5).clamp(0.0, 1.0)) as u8;
         }
@@ -3697,8 +4290,9 @@ impl Ink {
 }
 
 /// How far apart two points are.
+#[inline(always)]
 fn distance(a: Point, b: Point) -> f32 {
-    (b.0 - a.0).hypot(b.1 - a.1)
+    hypot_fast(b.0 - a.0, b.1 - a.1)
 }
 
 /// How long a run of points is, end to end.
@@ -3751,20 +4345,50 @@ pub(super) fn lay_inks(bounds: Rect, inks: &[Ink]) -> Mask {
 /// A line with round ends, half so wide at one end and so wide at the
 /// other, laid into a mask as `stamp` lays one.
 fn stamp_tapered(mask: &mut Mask, a: Point, b: Point, half_a: f32, half_b: f32) {
-    let reach = half_a.max(half_b) + 1.0;
+    let max_half = half_a.max(half_b);
+    let reach = max_half + 1.0;
     let (left, top) = ((a.0.min(b.0) - reach).floor() as i32, (a.1.min(b.1) - reach).floor() as i32);
     let (right, bottom) = ((a.0.max(b.0) + reach).ceil() as i32, (a.1.max(b.1) + reach).ceil() as i32);
     let part = Rect::new(left, top, right - left, bottom - top).intersect(mask.bounds);
+    if part.is_empty() {
+        return;
+    }
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let long = dx * dx + dy * dy;
+    let inv_long = if long > 0.0 { 1.0 / long } else { 0.0 };
+    let dh = half_b - half_a;
+    let narrow = part.w > 24 && dy.abs() > 1e-3;
+    let slope = if narrow { dx / dy } else { 0.0 };
+    let hx = if narrow { reach * long.sqrt() / dy.abs() + 1.0 } else { 0.0 };
+    let max_dist_sq = (max_half + 0.5) * (max_half + 0.5);
     for y in part.y..part.bottom() {
-        let row = &mut mask.alpha[((y - mask.bounds.y) * mask.bounds.w + part.x - mask.bounds.x) as usize..][..part.w as usize];
         let py = y as f32 + 0.5;
-        for (column, cover) in row.iter_mut().enumerate() {
-            let px = (part.x + column as i32) as f32 + 0.5;
-            let t = if long > 0.0 { (((px - a.0) * dx + (py - a.1) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
-            let far = (px - a.0 - dx * t).hypot(py - a.1 - dy * t) - (half_a + (half_b - half_a) * t);
-            *cover = (*cover).max(((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8);
+        let (x0, x1) = if narrow {
+            let x_mid = a.0 + (py - a.1) * slope;
+            (((x_mid - hx).floor() as i32).max(part.x), ((x_mid + hx).ceil() as i32).min(part.right()))
+        } else {
+            (part.x, part.right())
+        };
+        if x0 >= x1 {
+            continue;
+        }
+        let row = &mut mask.alpha[((y - mask.bounds.y) * mask.bounds.w + x0 - mask.bounds.x) as usize..][..(x1 - x0) as usize];
+        let py_a = py - a.1;
+        let py_dy = py_a * dy;
+        let mut px_a = x0 as f32 + 0.5 - a.0;
+        for cover in row.iter_mut() {
+            let t = ((px_a * dx + py_dy) * inv_long).clamp(0.0, 1.0);
+            let ex = px_a - dx * t;
+            let ey = py_a - dy * t;
+            let d2 = ex * ex + ey * ey;
+            if d2 < max_dist_sq {
+                let far = d2.sqrt() - (half_a + dh * t);
+                let c = ((0.5 - far).clamp(0.0, 1.0) * 255.0) as u8;
+                if c > *cover {
+                    *cover = c;
+                }
+            }
+            px_a += 1.0;
         }
     }
 }
@@ -3784,11 +4408,45 @@ fn stamp_weighted(mask: &mut Mask, a: Point, b: Point, half: f32, strength: f32)
     let (left, top) = ((a.0.min(b.0) - reach).floor() as i32, (a.1.min(b.1) - reach).floor() as i32);
     let (right, bottom) = ((a.0.max(b.0) + reach).ceil() as i32, (a.1.max(b.1) + reach).ceil() as i32);
     let part = Rect::new(left, top, right - left, bottom - top).intersect(mask.bounds);
+    if part.is_empty() {
+        return;
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let long = dx * dx + dy * dy;
+    let inv_long = if long > 0.0 { 1.0 / long } else { 0.0 };
+    let len = long.sqrt();
+    let narrow = part.w > 24 && dy.abs() > 1e-3;
+    let slope = if narrow { dx / dy } else { 0.0 };
+    let hx = if narrow { reach * len / dy.abs() + 1.0 } else { 0.0 };
+    let max_dist_sq = (half + 0.5) * (half + 0.5);
     for y in part.y..part.bottom() {
-        let row = &mut mask.alpha[((y - mask.bounds.y) * mask.bounds.w + part.x - mask.bounds.x) as usize..][..part.w as usize];
-        for (column, cover) in row.iter_mut().enumerate() {
-            let far = segment(((part.x + column as i32) as f32 + 0.5, y as f32 + 0.5), a, b) - half;
-            *cover = (*cover).max(((0.5 - far).clamp(0.0, 1.0) * strength) as u8);
+        let py = y as f32 + 0.5;
+        let (x0, x1) = if narrow {
+            let x_mid = a.0 + (py - a.1) * slope;
+            (((x_mid - hx).floor() as i32).max(part.x), ((x_mid + hx).ceil() as i32).min(part.right()))
+        } else {
+            (part.x, part.right())
+        };
+        if x0 >= x1 {
+            continue;
+        }
+        let row = &mut mask.alpha[((y - mask.bounds.y) * mask.bounds.w + x0 - mask.bounds.x) as usize..][..(x1 - x0) as usize];
+        let py_a = py - a.1;
+        let py_dy = py_a * dy;
+        let mut px_a = x0 as f32 + 0.5 - a.0;
+        for cover in row.iter_mut() {
+            let t = ((px_a * dx + py_dy) * inv_long).clamp(0.0, 1.0);
+            let ex = px_a - dx * t;
+            let ey = py_a - dy * t;
+            let d2 = ex * ex + ey * ey;
+            if d2 < max_dist_sq {
+                let far = d2.sqrt() - half;
+                let c = ((0.5 - far).clamp(0.0, 1.0) * strength) as u8;
+                if c > *cover {
+                    *cover = c;
+                }
+            }
+            px_a += 1.0;
         }
     }
 }
@@ -3857,47 +4515,89 @@ pub fn smooth_through(points: &[Point], step: f32) -> Vec<Point> {
 /// where there are many.
 pub fn fill_path(bounds: Rect, path: &[Point]) -> Mask {
     let width = bounds.w.max(0) as usize;
-    let mut alpha = vec![0u8; width * bounds.h.max(0) as usize];
-    if width == 0 {
+    let height = bounds.h.max(0) as usize;
+    let mut alpha = vec![0u8; width * height];
+    if width == 0 || height == 0 || path.len() < 2 {
         return Mask { bounds, alpha };
     }
+    // Precompute non-horizontal edges with y_min, y_max, x at a.1 (shifted by bounds.x),
+    // and precomputed slope dx/dy so inner scanlines do zero divisions.
+    let bx = bounds.x as f32;
+    let by_min = bounds.y as f32;
+    let by_max = (bounds.y + bounds.h) as f32;
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(path.len());
+    for pair in path.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.1 == b.1 {
+            continue;
+        }
+        let (y0, y1, x0) = if a.1 < b.1 { (a.1, b.1, a.0 - bx) } else { (b.1, a.1, b.0 - bx) };
+        if y1 < by_min || y0 > by_max {
+            continue;
+        }
+        let dx_dy = (b.0 - a.0) / (b.1 - a.1);
+        edges.push((y0, y1, x0, dx_dy));
+    }
+    if edges.is_empty() {
+        return Mask { bounds, alpha };
+    }
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     const ACROSS: usize = 4;
-    let fill_row = |(row, crossings): &mut (Vec<f32>, Vec<f32>), (y, out): (usize, &mut [u8])| {
-        let y = y as i32;
-        row.iter_mut().for_each(|cover| *cover = 0.0);
+    const SHARE: f32 = 1.0 / ACROSS as f32;
+    let wf = width as f32;
+    let fill_row = |(row, crossings, active): &mut (Vec<f32>, Vec<f32>, Vec<(f32, f32, f32, f32)>), (y, out): (usize, &mut [u8])| {
+        let y_base = (bounds.y + y as i32) as f32;
+        let y_bot = y_base + 1.0;
+        active.clear();
+        for &e in &edges {
+            if e.0 >= y_bot {
+                break;
+            }
+            if e.1 > y_base {
+                active.push(e);
+            }
+        }
+        if active.is_empty() {
+            return;
+        }
+        row.fill(0.0);
         for sub in 0..ACROSS {
-            let line = (bounds.y + y) as f32 + (sub as f32 + 0.5) / ACROSS as f32;
+            let line = y_base + (sub as f32 + 0.5) * SHARE;
             crossings.clear();
-            for pair in path.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                if (a.1 > line) != (b.1 > line) {
-                    crossings.push(a.0 + (line - a.1) / (b.1 - a.1) * (b.0 - a.0) - bounds.x as f32);
+            for &(y0, y1, x0, dx_dy) in active.iter() {
+                if line >= y0 && line < y1 {
+                    crossings.push(x0 + (line - y0) * dx_dy);
                 }
             }
-            crossings.sort_by(|a, b| a.total_cmp(b));
+            if crossings.len() == 2 {
+                if crossings[0] > crossings[1] {
+                    crossings.swap(0, 1);
+                }
+            } else if crossings.len() > 2 {
+                crossings.sort_unstable_by(|a, b| a.total_cmp(b));
+            }
             for span in crossings.chunks_exact(2) {
-                let (from, to) = (span[0].clamp(0.0, width as f32), span[1].clamp(0.0, width as f32));
+                let (from, to) = (span[0].clamp(0.0, wf), span[1].clamp(0.0, wf));
                 if to <= from {
                     continue;
                 }
-                let (first, last) = (from.floor() as usize, to.floor() as usize);
-                let share = 1.0 / ACROSS as f32;
+                let (first, last) = (from as usize, to as usize);
                 if first == last {
-                    row[first] += (to - from) * share;
+                    row[first] += (to - from) * SHARE;
                     continue;
                 }
-                row[first] += (first as f32 + 1.0 - from) * share;
+                row[first] += (first as f32 + 1.0 - from) * SHARE;
                 for cover in &mut row[first + 1..last] {
-                    *cover += share;
+                    *cover += SHARE;
                 }
-                row[last] += (to - last as f32) * share;
+                row[last] += (to - last as f32) * SHARE;
             }
         }
-        for (pixel, cover) in out.iter_mut().zip(row.iter()) {
+        for (pixel, &cover) in out.iter_mut().zip(row.iter()) {
             *pixel = (cover.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     };
-    let buffers = || (vec![0.0f32; width + 1], Vec::new());
+    let buffers = || (vec![0.0f32; width + 1], Vec::with_capacity(8), Vec::with_capacity(16));
     match alpha.len() >= 1 << 14 {
         true => alpha.par_chunks_mut(width).enumerate().for_each_init(buffers, fill_row),
         false => {
@@ -3909,13 +4609,16 @@ pub fn fill_path(bounds: Rect, path: &[Point]) -> Mask {
 }
 
 /// How far a point is from a line between two others.
+#[inline(always)]
 fn segment(p: Point, a: Point, b: Point) -> f32 {
     let (px, py, bx, by) = (p.0 - a.0, p.1 - a.1, b.0 - a.0, b.1 - a.1);
-    let along = if bx == 0.0 && by == 0.0 { 0.0 } else { ((px * bx + py * by) / (bx * bx + by * by)).clamp(0.0, 1.0) };
-    (px - bx * along).hypot(py - by * along)
+    let len_sq = bx * bx + by * by;
+    let along = if len_sq == 0.0 { 0.0 } else { ((px * bx + py * by) / len_sq).clamp(0.0, 1.0) };
+    hypot_fast(px - bx * along, py - by * along)
 }
 
 /// How far a point is from the edge of a triangle, negative inside.
+#[inline(always)]
 fn triangle(p: Point, a: Point, b: Point, c: Point) -> f32 {
     let edge = |from: Point, to: Point| {
         let (ex, ey, vx, vy) = (to.0 - from.0, to.1 - from.1, p.0 - from.0, p.1 - from.1);
@@ -3932,9 +4635,10 @@ fn triangle(p: Point, a: Point, b: Point, c: Point) -> f32 {
 
 /// How far a point, counted from the middle of a rectangle with rounded
 /// corners, is from its edge.
+#[inline(always)]
 fn round_box(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
     let (across, down) = (x.abs() - (half_w - radius), y.abs() - (half_h - radius));
-    across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - radius
+    hypot_fast(across.max(0.0), down.max(0.0)) + across.max(down).min(0.0) - radius
 }
 
 /// How far round the edge of a box with round corners a point is, from
@@ -3985,10 +4689,12 @@ fn perimeter_along(x: f32, y: f32, half_w: f32, half_h: f32, radii: [f32; 4]) ->
 
 /// How far a point, counted from the middle of an ellipse, is from its
 /// edge: near enough for a line a few pixels wide.
+#[inline(always)]
 fn ellipse(x: f32, y: f32, rx: f32, ry: f32) -> f32 {
     let (rx, ry) = (rx.max(0.5), ry.max(0.5));
-    let outward = (x / rx).hypot(y / ry);
-    let slope = (x / (rx * rx)).hypot(y / (ry * ry));
+    let (inv_rx, inv_ry) = (1.0 / rx, 1.0 / ry);
+    let outward = hypot_fast(x * inv_rx, y * inv_ry);
+    let slope = hypot_fast(x * inv_rx * inv_rx, y * inv_ry * inv_ry);
     if slope < 1e-6 { -rx.min(ry) } else { outward * (outward - 1.0) / slope }
 }
 

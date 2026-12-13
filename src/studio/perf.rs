@@ -351,3 +351,132 @@ fn save_timings() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[test]
+#[ignore]
+fn extra_timings() {
+    let (w, h) = (3840, 2160);
+    let img = photo(w, h, 7);
+    let src = img.levels[0].2.clone();
+    let mut dst = vec![0u32; (w * h) as usize];
+
+    figures("canvas::copy_into 4K", (0..15).map(|_| {
+        let t = Instant::now();
+        canvas::copy_into(&mut dst, &src);
+        std::hint::black_box(dst[0]);
+        t.elapsed()
+    }).collect());
+
+    figures("canvas::darken_into 4K", (0..15).map(|_| {
+        let t = Instant::now();
+        canvas::darken_into(&mut dst, &src, 128);
+        std::hint::black_box(dst[0]);
+        t.elapsed()
+    }).collect());
+
+    // changed: no diff, small diff (cursor/box), large diff (selection drag)
+    canvas::copy_into(&mut dst, &src);
+    figures("canvas::changed 4K (none)", (0..15).map(|_| {
+        let t = Instant::now();
+        std::hint::black_box(canvas::changed(&src, &mut dst, w as usize));
+        t.elapsed()
+    }).collect());
+
+    figures("canvas::changed 4K (small)", (0..15).map(|at| {
+        let mut now = src.clone();
+        for y in 500..650 {
+            for x in 800..1000 {
+                now[(y * w + x) as usize] ^= (at as u32) + 1;
+            }
+        }
+        canvas::copy_into(&mut dst, &src);
+        let t = Instant::now();
+        std::hint::black_box(canvas::changed(&now, &mut dst, w as usize));
+        t.elapsed()
+    }).collect());
+
+    // canvas::spotlight 4K
+    figures("canvas::spotlight 4K", (0..11).map(|_| {
+        canvas::copy_into(&mut dst, &src);
+        let t = Instant::now();
+        Canvas::new(&mut dst, w, h).spotlight(Rect::new(0, 0, w, h), &[(Rect::new(600, 400, 1200, 800), 16), (Rect::new(2200, 900, 900, 700), 16)], 96);
+        std::hint::black_box(dst[0]);
+        t.elapsed()
+    }).collect());
+
+    // output::encode PNG 4K RGB & RGBA
+    figures("output::encode PNG 4K RGB", (0..5).map(|_| {
+        let t = Instant::now();
+        std::hint::black_box(crate::output::encode(w as u32, h as u32, &src, false).unwrap());
+        t.elapsed()
+    }).collect());
+
+    let png_bytes = crate::output::encode(w as u32, h as u32, &src, false).unwrap();
+    figures("frame::open PNG 4K", (0..7).map(|_| {
+        let t = Instant::now();
+        std::hint::black_box(crate::frame::open(&png_bytes).unwrap());
+        t.elapsed()
+    }).collect());
+
+    // pin::sized mipmap 4K -> 1080p
+    figures("pin::sized 4K->1080p", (0..9).map(|_| {
+        let t = Instant::now();
+        std::hint::black_box(crate::pin::sized(&src, w, h, w / 2, h / 2));
+        t.elapsed()
+    }).collect());
+
+    // frame::set 1080p with Aurora mesh + 2xl shadow + rounded corners
+    let small = photo(1920, 1080, 9).levels[0].2.clone();
+    let frame = crate::frame::Frame {
+        backdrop: crate::frame::Backdrop::Gradient(crate::frame::named("aurora").unwrap()),
+        pad: (64, 64),
+        radius: 16,
+        shadow: crate::frame::Shadow::named("2xl").unwrap(),
+        ..Default::default()
+    };
+    figures("frame::set 1080p+mesh+2xl", (0..7).map(|_| {
+        let t = Instant::now();
+        std::hint::black_box(crate::frame::set(frame, &small, 1920, 1080, 12, 1.0, None, "", None));
+        t.elapsed()
+    }).collect());
+
+    // studio::effects smooth blur on 1200x800
+    let mut blur_doc = Doc::new(1200, 800);
+    blur_doc.layers.push(Layer::picture(Picture::new(Arc::new(photo(1200, 800, 5)), "p".into(), (600.0, 400.0))));
+    let mut blur = Shape::new(Tool::Blur, 0, effects::stroke_for(24.0), (100.0, 100.0));
+    (blur.points[1], blur.style) = ((1100.0, 700.0), effects::SMOOTH);
+    blur_doc.layers.push(Layer::shape(blur));
+    let mut text = Text::load();
+    figures("effects::blur SMOOTH 1000x600", (0..7).map(|_| {
+        let t = Instant::now();
+        std::hint::black_box(blur_doc.render(1.0, &mut text));
+        t.elapsed()
+    }).collect());
+
+    // capture-mode Editor::draw 4K (dragging arrow / rect / oval)
+    let mut dim = vec![0u32; (w * h) as usize];
+    canvas::darken_into(&mut dim, &src, 128);
+    let shot = crate::editor::Shot { width: w, height: h, pixels: Box::new(src.clone()) };
+    let mut ed = crate::editor::Editor::new(shot, dim, vec![Rect::new(0, 0, w, h)], Vec::new(), crate::editor::Settings::default(), Text::load());
+    let plain = crate::editor::Mods::default();
+    ed.pointer_moved(w / 5, h / 5, plain);
+    ed.pressed(0);
+    ed.pointer_moved(w * 4 / 5, h * 4 / 5, plain);
+    ed.released();
+    for (key, name) in [('a', "editor: draw arrow 4K"), ('r', "editor: draw rect 4K"), ('o', "editor: draw oval 4K"), ('p', "editor: draw pen 4K")] {
+        ed.key(crate::editor::Key::Char(key), plain);
+        let (from, to) = ((w / 4, h / 4), (w * 3 / 4, h * 3 / 4));
+        ed.pointer_moved(from.0, from.1, plain);
+        ed.pressed(3000);
+        let mut times = Vec::new();
+        for step in 1..=30 {
+            let wobble = if key == 'p' { ((step as f32 * 0.4).sin() * h as f32 / 10.0) as i32 } else { 0 };
+            ed.pointer_moved(from.0 + (to.0 - from.0) * step / 30, from.1 + (to.1 - from.1) * step / 30 + wobble, plain);
+            let t = Instant::now();
+            ed.draw(&mut dst);
+            times.push(t.elapsed());
+        }
+        ed.released();
+        figures(name, times);
+    }
+}

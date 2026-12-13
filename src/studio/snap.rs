@@ -36,15 +36,20 @@ impl Studio {
         match self.on_page() {
             true => {
                 for index in 0..self.frame_count() {
-                    let frame = &self.pages[self.page].frames[index];
-                    let (fx, fy, layers) = (frame.x, frame.y, frame.layers.clone());
-                    boxes.push([fx, fy, fx + frame.width as f32, fy + frame.height as f32]);
+                    let (fx, fy, fw, fh) = {
+                        let frame = &self.pages[self.page].frames[index];
+                        (frame.x, frame.y, frame.width as f32, frame.height as f32)
+                    };
+                    boxes.push([fx, fy, fx + fw, fy + fh]);
+                    let layers = std::mem::take(&mut self.pages[self.page].frames[index].layers);
                     add(&mut boxes, &layers, (fx - x0, fy - y0), &mut self.text);
+                    self.pages[self.page].frames[index].layers = layers;
                 }
             }
             false => {
-                let layers = self.pages[self.page].loose.layers.clone();
+                let layers = std::mem::take(&mut self.pages[self.page].loose.layers);
                 add(&mut boxes, &layers, (-x0, -y0), &mut self.text);
+                self.pages[self.page].loose.layers = layers;
             }
         }
         boxes
@@ -95,7 +100,9 @@ impl Studio {
     pub(super) fn snap(&mut self, dx: f32, dy: f32) -> (f32, f32) {
         self.guides.clear();
         self.gaps.clear();
-        let held: Vec<(f32, f32, f32, f32)> = self.held.clone().iter().map(|layer| layer.bounds(&mut self.text)).collect();
+        let held_layers = std::mem::take(&mut self.held);
+        let held: Vec<(f32, f32, f32, f32)> = held_layers.iter().map(|layer| layer.bounds(&mut self.text)).collect();
+        self.held = held_layers;
         let Some(&(mut left, mut top, _, _)) = held.first() else { return (dx, dy) };
         let (mut right, mut bottom) = (f32::MIN, f32::MIN);
         for &(x, y, w, h) in &held {

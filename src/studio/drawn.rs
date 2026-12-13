@@ -40,8 +40,7 @@ pub(super) fn both(a: Rect, b: Rect) -> Rect {
 pub(super) fn reach(layer: &Layer, times: f32, text: &mut Text) -> Rect {
     match &layer.kind {
         Kind::Picture(picture) => {
-            let mut at = picture.clone();
-            (at.cx, at.cy, at.w, at.h) = (picture.cx * times, picture.cy * times, picture.w * times, picture.h * times);
+            let (cx, cy, w, h) = (picture.cx * times, picture.cy * times, picture.w * times, picture.h * times);
             let lift = times * SHADOW_SIZE.max(1.0);
             let preset = Shadow::of_preset(picture.shadow.saturating_sub(1));
             let custom = [picture.drop];
@@ -51,18 +50,31 @@ pub(super) fn reach(layer: &Layer, times: f32, text: &mut Text) -> Rect {
                 _ => preset.layers(),
             };
             let out = layers.iter().map(|layer| (f32::from(layer.blur.max(0)) * 1.5 + f32::from(layer.spread).max(0.0) + f32::from(layer.x.abs().max(layer.y.abs()))) * lift).fold(0.0f32, f32::max);
-            let corners = at.corners();
-            let (left, top) = (corners.iter().map(|c| c.0).fold(f32::MAX, f32::min), corners.iter().map(|c| c.1).fold(f32::MAX, f32::min));
-            let (right, bottom) = (corners.iter().map(|c| c.0).fold(f32::MIN, f32::max), corners.iter().map(|c| c.1).fold(f32::MIN, f32::max));
+            let (hw, hh) = (w * 0.5, h * 0.5);
+            let (rx, ry) = if picture.angle == 0.0 {
+                (hw, hh)
+            } else {
+                let (sin, cos) = picture.angle.sin_cos();
+                (hw * cos.abs() + hh * sin.abs(), hw * sin.abs() + hh * cos.abs())
+            };
+            let (left, top, right, bottom) = (cx - rx, cy - ry, cx + rx, cy + ry);
             Rect::new((left - out).floor() as i32 - 4, (top - out).floor() as i32 - 4, (right - left + 2.0 * out).ceil() as i32 + 9, (bottom - top + 2.0 * out).ceil() as i32 + 9)
         }
         Kind::Shape(shape) => {
-            let shape = if times == 1.0 { shape.clone() } else { scaled(shape, times) };
-            let body = shape.bounds(text).inflate((shape.stroke * 3.0) as i32 + 10);
+            let body = if times == 1.0 {
+                shape.bounds(text).inflate((shape.stroke * 3.0) as i32 + 10)
+            } else {
+                let s = scaled(shape, times);
+                s.bounds(text).inflate((s.stroke * 3.0) as i32 + 10)
+            };
             match shape.shadow {
                 Some(drop) => {
-                    let out = (f32::from(drop.blur.max(0)) * 1.5 + f32::from(drop.spread).max(0.0)).ceil() as i32 + 4;
-                    both(body, body.inflate(out).moved(i32::from(drop.x), i32::from(drop.y)))
+                    let drop_x = if times == 1.0 { i32::from(drop.x) } else { (f32::from(drop.x) * times).round() as i32 };
+                    let drop_y = if times == 1.0 { i32::from(drop.y) } else { (f32::from(drop.y) * times).round() as i32 };
+                    let drop_blur = if times == 1.0 { f32::from(drop.blur.max(0)) } else { (f32::from(drop.blur.max(0)) * times).round() };
+                    let drop_spread = if times == 1.0 { f32::from(drop.spread).max(0.0) } else { (f32::from(drop.spread) * times).round().max(0.0) };
+                    let out = (drop_blur * 1.5 + drop_spread).ceil() as i32 + 4;
+                    both(body, body.inflate(out).moved(drop_x, drop_y))
                 }
                 None => body,
             }
@@ -138,7 +150,74 @@ impl Studio {
                 grown
             }
         };
-        let now = self.reaches(zoom);
+        // Incrementally update reaches: only layers that could have changed
+        // (touched list, carried layers, stack holders/members, and lines
+        // transitively stuck to any of them) need re-measuring; untouched
+        // layers keep their cached reach.
+        let mut now = drawn.reaches.clone();
+        let n = self.doc.layers.len();
+        let mut check = vec![false; n];
+        for &layer in &list {
+            check[layer] = true;
+        }
+        for &(idx, _) in &self.board.carried {
+            if idx < n {
+                check[idx] = true;
+            }
+        }
+        if !self.doc.stacks.is_empty() {
+            for (i, layer) in self.doc.layers.iter().enumerate() {
+                let id = super::stacks::layer_id(layer);
+                if self.doc.stacks.iter().any(|s| s.holder == Some(id) || s.members.contains(&id)) {
+                    check[i] = true;
+                }
+            }
+        }
+        // Mark elbow connectors (which can re-route around any moving obstacle),
+        // lines transitively stuck to any checked layer, and sibling lines sharing
+        // an anchor with a checked line (which `spread` can fan apart).
+        for (i, layer) in self.doc.layers.iter().enumerate() {
+            if let Kind::Shape(shape) = &layer.kind {
+                if shape.elbow {
+                    check[i] = true;
+                }
+            }
+        }
+        loop {
+            let mut more = false;
+            for (i, layer) in self.doc.layers.iter().enumerate() {
+                if check[i] {
+                    continue;
+                }
+                if let Kind::Shape(shape) = &layer.kind {
+                    let touches = shape.stuck.iter().flatten().any(|&(id, ..)| {
+                        self.doc.layers.iter().enumerate().any(|(j, other)| {
+                            if !check[j] {
+                                return false;
+                            }
+                            if super::stacks::layer_id(other) == id {
+                                return true;
+                            }
+                            matches!(&other.kind, Kind::Shape(s) if s.stuck.iter().flatten().any(|&(oid, ..)| oid == id))
+                        })
+                    });
+                    if touches {
+                        check[i] = true;
+                        more = true;
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let layers = std::mem::take(&mut self.doc.layers);
+        for (i, layer) in layers.iter().enumerate() {
+            if check[i] {
+                now[i] = reach(layer, zoom, &mut self.text);
+            }
+        }
+        self.doc.layers = layers;
         let Some(drawn) = self.drawn_of(index, band) else { return false };
         let mut changed: Vec<bool> = (0..now.len()).map(|layer| now[layer] != drawn.reaches[layer]).collect();
         for &layer in &list {
@@ -195,12 +274,19 @@ impl Studio {
         }
         for area in damage {
             let started = std::time::Instant::now();
-            let fresh = self.doc.render_part(zoom, area, &mut self.text);
+            let fresh = self.doc.render_part_with_reaches(zoom, area, &now, &mut self.text);
             self.draw_debug.piece(super::drawdebug::Way::Damage, index, band, area, zoom, started);
             let Some(drawn) = self.drawn_slot(index, band).as_mut() else { return false };
-            for row in 0..area.h {
-                let into = ((area.y - grown.y + row) * grown.w + area.x - grown.x) as usize;
-                drawn.pixels[into..into + area.w as usize].copy_from_slice(&fresh[(row * area.w) as usize..((row + 1) * area.w) as usize]);
+            let (gw, aw, dx, dy) = (grown.w as usize, area.w as usize, (area.x - grown.x) as usize, (area.y - grown.y) as usize);
+            let dst_rows = &mut drawn.pixels[dy * gw..(dy + area.h as usize) * gw];
+            if aw * area.h as usize >= 1 << 17 {
+                dst_rows.par_chunks_mut(gw).zip(fresh.par_chunks_exact(aw)).for_each(|(dst, src)| {
+                    dst[dx..dx + aw].copy_from_slice(src);
+                });
+            } else {
+                for (dst, src) in dst_rows.chunks_mut(gw).zip(fresh.chunks_exact(aw)) {
+                    dst[dx..dx + aw].copy_from_slice(src);
+                }
             }
         }
         let stamp = self.doc.stamp;
