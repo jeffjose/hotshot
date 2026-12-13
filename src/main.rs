@@ -648,21 +648,23 @@ struct Taken {
 /// or nothing, if it was called off.
 #[allow(clippy::too_many_arguments)]
 fn pick(display: &mut Display, named: Option<Rect>, reopened: Option<(Rect, frame::Photo, Vec<shapes::Shape>)>, photo: Option<frame::Photo>, mut arrow: Option<canvas::Pointer>, options: &Options, font: std::thread::JoinHandle<Text>, trace: &dyn Fn(&str)) -> x11::Result<Option<Taken>> {
-    // The first frame is the screen darkened and nothing else: it is
-    // what says hotshot has started, and the server makes it of its own
-    // copy of the screen, without a pixel having come here. The keyboard
-    // is taken there and then, so that nothing typed goes to what is
-    // under the window.
+    // The first frame is the screen just as it was, frozen: the server
+    // makes it of its own copy of the screen, without a pixel having come
+    // here, and nothing is darkened until an area is dragged out. The
+    // keyboard is taken there and then, so that nothing typed goes to
+    // what is under the window; and only the crosshair is read of the
+    // cursors before it, the rest once the first frame is up.
     let dim = options.settings.dim.min(100);
     // Not under Wayland, where the server has nothing of the screen to
     // freeze: the picture is asked for first, and then shown.
-    let frozen = !display.managed && display.freeze(dim)?;
+    let frozen = !display.managed && display.freeze()?;
     let mut grabbed = false;
     if frozen {
-        trace("frozen screen up");
-        display.prepare()?;
+        trace("frozen screen asked for");
+        display.prepare_first()?;
         display.set_cursor(editor::Cursor::Crosshair);
         grabbed = display.grab();
+        trace("frozen screen up, keys had");
     }
     // Now the pixels, which on some graphics cards are a while coming.
     // Where the screen is frozen in the server and its memory shared,
@@ -693,17 +695,22 @@ fn pick(display: &mut Display, named: Option<Rect>, reopened: Option<(Rect, fram
                     shot[((area.y + row) * width + area.x) as usize..][..across].copy_from_slice(&photo.pixels[(row * photo.width) as usize..][..across]);
                 }
             }
-            canvas::darken_into(&mut dimmed, &shot, 256 - dim * 256 / 100);
-            canvas::copy_into(&mut frame, &dimmed);
+            // What the server is to show: the screen as it was, which is
+            // what the frozen window shows already but where a picture
+            // come back to has been put.
+            canvas::copy_into(&mut frame, &shot);
             if let (true, Some(area), true) = (frozen, named, reopened.is_some()) {
                 display.present(&frame, &[area])?;
             }
             if !frozen {
                 display.show(&frame)?;
                 trace("frozen screen up");
-                display.prepare()?;
+                display.prepare_first()?;
                 grabbed = display.grab();
             }
+            // Darkened only once it is up: nothing is, until an area is
+            // dragged out.
+            canvas::darken_into(&mut dimmed, &shot, 256 - dim * 256 / 100);
             // Every strip had already: nothing more to read.
             let mut all = Strips::new(0, width, height, 0);
             all.have_all();
@@ -749,13 +756,15 @@ fn pick(display: &mut Display, named: Option<Rect>, reopened: Option<(Rect, fram
             unseen = 0;
             editor.draw(&mut back);
             // Only what has changed goes up, the first time too: under
-            // it is the screen as the server darkened it, which is the
-            // screen as it was darkened here to within a shade, and a
-            // whole 4K frame is a long time going up.
+            // it is the frozen screen as the server put it up, the same
+            // pixels as these, and a whole 4K frame is a long time going up.
             let parts = strips.changed(&back, &mut frame);
             display.present(&frame, &parts)?;
             if std::mem::take(&mut first) {
                 trace("first frame of the editor up");
+                // The cursors not needed for it, read now it is up.
+                display.prepare_rest()?;
+                trace("the rest of the cursors read");
             }
         }
         // What the windows are called, for the bar of a window round the

@@ -168,13 +168,13 @@ pub enum Cursor {
 /// and a click would take it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Windows {
-    /// Not at all, and a click takes nothing: the whole screen is dark
-    /// until an area is dragged out.
+    /// Not at all, and a click takes nothing.
     Off,
-    /// By a line round it, dark like the rest.
+    /// By a line round it.
     Outline,
-    /// As it is, undarkened: on a screen one window fills, that is the
-    /// whole screen bright until an area is dragged out.
+    /// As it is, undarkened. Nothing is darkened before an area is
+    /// dragged out any more, so this is now the same as `Outline`, kept
+    /// for the config files that say it.
     Bright,
 }
 
@@ -1305,9 +1305,9 @@ impl Editor {
         (self.arrow, self.arrow_shows, self.dirty) = (Some(pointer), shows, true);
     }
 
-    /// The screen darkened, as far as it has been read.
-    pub fn dimmed(&self) -> &[u32] {
-        &self.dim
+    /// The screen as it was, as far as it has been read.
+    pub fn plain(&self) -> &[u32] {
+        &self.shot.pixels
     }
 
     /// Whether anything has changed since the last frame was drawn.
@@ -4199,7 +4199,10 @@ impl Editor {
         let (px, pad) = (layout.px, layout.px as i32 / 2);
         let accent = self.settings.accent;
 
-        canvas::copy_into(out, &self.dim);
+        // Nothing is darkened until an area is being dragged out, or has
+        // been: until then the screen shows just as it was, so that
+        // hotshot starting is not a flash of the whole of it going dark.
+        canvas::copy_into(out, if self.selection.is_some() { &self.dim } else { &self.shot.pixels });
         // The frame the picture is set in, where it will be: round the
         // selection, over whatever of the screen that takes. Not while
         // the selection is being reshaped, which changes it every frame.
@@ -4257,10 +4260,9 @@ impl Editor {
                 .collect(),
             _ => Vec::new(),
         };
-        // What is selected shows as it is. Before there is a selection,
-        // everything is dark, as the screen was the moment it froze;
-        // the window a click would take is told by a line round it, or
-        // if it is wanted so, by showing as it is too.
+        // What is selected shows as it is, and the rest darkened. Before
+        // there is a selection nothing is; the window a click would take
+        // is told by a line round it.
         let window = if self.drag == Drag::None && self.selection.is_none() { self.window } else { None };
         let lit = self.selection.or(window.filter(|_| self.settings.windows == Windows::Bright));
         let round = self.corner_radius();
@@ -5528,17 +5530,43 @@ mod tests {
         click(&mut editor, (1500, 50), 0);
         assert_eq!(editor.selection(), None);
 
-        // Until something is selected the screen is dark all over, the
-        // window under the pointer too, which has only a line round it;
-        // unless it is wanted bright.
+        // Until something is selected nothing is darkened: the screen
+        // shows as it was, the window under the pointer with a line
+        // round it.
         let mut out = vec![0u32; 1600 * 900];
         let mut editor = self::editor(1600, 900);
         editor.pointer_moved(150, 300, PLAIN);
         editor.draw(&mut out);
-        assert_eq!((out[300 * 1600 + 400], out[80 * 1600 + 400]), (0x7A7A7A, Settings::default().accent));
-        editor.settings.windows = Windows::Bright;
+        assert_eq!((out[300 * 1600 + 400], out[80 * 1600 + 400]), (0xF4F4F4, Settings::default().accent));
+        // Away from any window too: the gray of the screen, as it was.
+        assert_eq!(out[850 * 1600 + 1550], editor.shot.pixels[850 * 1600 + 1550]);
+    }
+
+    #[test]
+    fn the_screen_darkens_only_once_an_area_is_being_dragged_out() {
+        let mut out = vec![0u32; 1600 * 900];
+        let mut editor = editor(1600, 900);
+        let outside = 850 * 1600 + 1550;
+        let plain = editor.shot.pixels[outside];
+        // Started, the pointer moved about, a button pressed and not yet
+        // moved far: still as it was.
+        editor.pointer_moved(200, 150, PLAIN);
         editor.draw(&mut out);
-        assert_eq!(out[300 * 1600 + 400], 0xF4F4F4);
+        assert_eq!(out[outside], plain);
+        editor.pressed(0);
+        editor.pointer_moved(201, 151, PLAIN);
+        editor.draw(&mut out);
+        assert_eq!(out[outside], plain, "a press that has not become a drag darkens nothing");
+        // Dragged: outside the area darkens, and inside stays as it is.
+        editor.pointer_moved(400, 300, PLAIN);
+        editor.draw(&mut out);
+        assert_eq!(out[outside], editor.dim[outside]);
+        assert_ne!(out[outside], plain);
+        assert_eq!(out[250 * 1600 + 300], editor.shot.pixels[250 * 1600 + 300]);
+        // And it stays so once let go.
+        editor.released();
+        editor.draw(&mut out);
+        assert_eq!(out[outside], editor.dim[outside]);
     }
 
     #[test]

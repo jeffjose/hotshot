@@ -154,10 +154,10 @@ pub fn run(options: &Options) -> ExitCode {
     if let Some(display) = display.as_mut() {
         let began = Instant::now();
         let up = match (wayland, &shot) {
-            (false, _) => display.freeze(50).map(|frozen| if frozen { "the screen frozen by the display itself" } else { "no way to freeze the screen in the display" }),
+            (false, _) => display.freeze().map(|frozen| if frozen { "the screen frozen by the display itself" } else { "no way to freeze the screen in the display" }),
             (true, Some((_, _, pixels))) => {
                 let mut frame = display.buffer();
-                canvas::darken_into(&mut frame, pixels, 128);
+                canvas::copy_into(&mut frame, pixels);
                 display.show(&frame).map(|()| "a window the desktop manages")
             }
             (true, None) => Err("there is no picture of the screen to show in it".into()),

@@ -169,12 +169,14 @@ pub fn whole() -> Result<(i32, i32, Vec<u32>)> {
         Some(file) => (PathBuf::from(file), false),
         None => (asked_of_portal()?, true),
     };
+    debug!("the desktop handed over the screen");
     let bytes = std::fs::read(&file).map_err(|error| format!("cannot read the picture of the screen at {}: {error}", file.display()))?;
     // The file was made for this and nothing else.
     if ours {
         let _ = std::fs::remove_file(&file);
     }
     let photo = crate::frame::open(&bytes).ok_or("the picture of the screen is not one hotshot can read")?;
+    debug!("its {} KB read as {} x {}", bytes.len() / 1024, photo.width, photo.height);
     Ok((photo.width, photo.height, photo.pixels))
 }
 
@@ -199,6 +201,10 @@ pub fn fitted(pixels: &[u32], width: i32, height: i32, whole: (i32, i32), monito
 pub fn screen(display: &Display) -> Result<Vec<u32>> {
     let (width, height, pixels) = whole()?;
     let all = (display.width, display.height);
+    // Already the size the display counts: as it is, not copied.
+    if (width, height) == all {
+        return Ok(pixels);
+    }
     Ok(fitted(&pixels, width, height, all, Rect::new(0, 0, all.0, all.1)))
 }
 

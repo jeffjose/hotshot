@@ -6,7 +6,7 @@
 //! is where whatever is done first will be done.
 //!
 //! Until a strip has come, nothing is drawn in it: what shows there is
-//! the screen as the server darkened it, which is right until something
+//! the frozen screen as the server put it up, which is right until something
 //! is selected or put over it, and is put right as soon as the strip is
 //! in.
 
@@ -56,14 +56,14 @@ impl Strips {
     }
 
     /// Reads the next strip, has the editor take it in, and puts it,
-    /// darkened, in the frame the display is taken to be showing.
+    /// as it is, in the frame the display is taken to be showing.
     pub fn read(&mut self, display: &Display, editor: &mut Editor, frame: &mut [u32]) -> Result<()> {
         let Some(strip) = self.coming.pop() else { return Ok(()) };
         let rows = strip * self.rows..((strip + 1) * self.rows).min(self.height);
         display.read_rows(self.segment, rows.clone())?;
         editor.arrived(rows.clone());
         let pixels = (rows.start * self.width) as usize..(rows.end * self.width) as usize;
-        frame[pixels.clone()].copy_from_slice(&editor.dimmed()[pixels]);
+        frame[pixels.clone()].copy_from_slice(&editor.plain()[pixels]);
         self.have[strip as usize] = true;
         Ok(())
     }

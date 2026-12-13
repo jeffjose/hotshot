@@ -107,6 +107,8 @@ pub struct Display {
     /// The first key code, how many symbols each has, and the symbols.
     keys: (u8, usize, Vec<u32>),
     cursors: HashMap<Cursor, u32>,
+    /// The cursor theme, read once and kept for the cursors loaded later.
+    theme: Option<x11rb::cursor::Handle>,
     cursor: Option<Cursor>,
     /// What the display said while something else was being waited for,
     /// still to be heard.
@@ -135,7 +137,7 @@ impl Display {
         }
         let (root, width, height, depth) = (root.root, i32::from(root.width_in_pixels), i32::from(root.height_in_pixels), root.root_depth);
         let shared = conn.extension_information(shm::X11_EXTENSION_NAME)?.is_some();
-        Ok(Display { conn, screen, root, width, height, depth, shared, window: NONE, gc: NONE, frozen: NONE, keys: (0, 0, Vec::new()), cursors: HashMap::new(), cursor: None, waiting: VecDeque::new(), time: CURRENT_TIME, managed: false, panes: Vec::new() })
+        Ok(Display { conn, screen, root, width, height, depth, shared, window: NONE, gc: NONE, frozen: NONE, keys: (0, 0, Vec::new()), cursors: HashMap::new(), theme: None, cursor: None, waiting: VecDeque::new(), time: CURRENT_TIME, managed: false, panes: Vec::new() })
     }
 
     /// Has its windows be ones the compositor manages, one to each
@@ -220,72 +222,66 @@ impl Display {
         Ok(())
     }
 
-    /// Freezes the screen: a copy of it is taken and, darkened by `dim`
-    /// per cent, put up in the window over everything, all of it within
-    /// the server and so at once. Reading a screen out of a graphics card
-    /// is another matter, a quarter of a second for 4K on some; that is
-    /// done afterwards, from the copy, with the frozen screen already up.
+    /// Freezes the screen: a copy of it is taken and put up, just as it
+    /// is, in the window over everything, all of it within the server and
+    /// so at once. Reading a screen out of a graphics card is another
+    /// matter, a quarter of a second for 4K on some; that is done
+    /// afterwards, from the copy, with the frozen screen already up.
     ///
-    /// Says whether it could: it takes the Render extension to darken a
-    /// picture the server holds. Without it the window is put up by `show`.
-    pub fn freeze(&mut self, dim: u32) -> Result<bool> {
-        let Some(format) = self.picture_format()? else { return Ok(false) };
+    /// Nothing is waited for: the server does what it is asked in the
+    /// order it is asked, so whatever is asked next comes after the window
+    /// is up, and what hotshot does meanwhile, reading the cursors from
+    /// disk, is done while the server is putting it up. `sync` waits.
+    ///
+    /// Says whether it could, which on an X server it always can; the
+    /// window is otherwise put up by `show`.
+    pub fn freeze(&mut self) -> Result<bool> {
         let (width, height) = (self.width as u16, self.height as u16);
-        let (frozen, dimmed, copier, picture) = (self.conn.generate_id()?, self.conn.generate_id()?, self.conn.generate_id()?, self.conn.generate_id()?);
+        let (frozen, copier) = (self.conn.generate_id()?, self.conn.generate_id()?);
         // Copied with the windows that are on it, which a copy of the
         // root otherwise leaves out as black holes.
         self.conn.create_gc(copier, self.root, &CreateGCAux::new().subwindow_mode(SubwindowMode::INCLUDE_INFERIORS).graphics_exposures(0))?;
         self.conn.create_pixmap(self.depth, frozen, self.root, width, height)?;
         self.conn.copy_area(self.root, frozen, copier, 0, 0, 0, 0, width, height)?;
-        self.frozen = frozen;
-        self.conn.create_pixmap(self.depth, dimmed, self.root, width, height)?;
-        self.conn.copy_area(frozen, dimmed, copier, 0, 0, 0, 0, width, height)?;
-        self.conn.render_create_picture(picture, dimmed, format, &render::CreatePictureAux::new())?;
-        let black = render::Color { red: 0, green: 0, blue: 0, alpha: (dim.min(100) * 0xFFFF / 100) as u16 };
-        self.conn.render_fill_rectangles(render::PictOp::OVER, picture, black, &[Rectangle { x: 0, y: 0, width, height }])?;
-        self.conn.render_free_picture(picture)?;
         self.conn.free_gc(copier)?;
-        self.raise(dimmed)?;
-        self.conn.free_pixmap(dimmed)?;
-        // It is up once the server answers something asked after it.
-        self.conn.get_input_focus()?.reply()?;
+        self.frozen = frozen;
+        self.raise(frozen)?;
         Ok(true)
+    }
+
+    /// Waits for the server to have done everything asked of it so far.
+    pub fn sync(&self) -> Result<()> {
+        self.conn.get_input_focus()?.reply()?;
+        Ok(())
     }
 
     /// A pointer of hotshot's own drawing, `cursors::SIZE` square with its
     /// point in the middle, each pixel opaque by its top byte and its
-    /// colors times that. None without the Render extension, or a kind of
-    /// pixel with a byte of how opaque.
-    fn drawn_cursor(&self, pixels: &[u32]) -> Result<Option<u32>> {
+    /// colors times that, in the Render extension's `format` for such
+    /// pixels.
+    fn drawn_cursor(&self, format: render::Pictformat, pixels: &[u32]) -> Result<u32> {
         use crate::cursors::{HOT, SIZE};
-        if self.conn.extension_information(render::X11_EXTENSION_NAME)?.is_none() {
-            return Ok(None);
-        }
-        let formats = self.conn.render_query_pict_formats()?.reply()?;
-        let Some(format) = formats.formats.iter().find(|format| format.type_ == render::PictType::DIRECT && format.depth == 32 && format.direct.alpha_mask == 0xFF && format.direct.alpha_shift == 24 && format.direct.red_shift == 16) else { return Ok(None) };
         let (pixmap, gc, picture, cursor) = (self.conn.generate_id()?, self.conn.generate_id()?, self.conn.generate_id()?, self.conn.generate_id()?);
         self.conn.create_pixmap(32, pixmap, self.root, SIZE as u16, SIZE as u16)?;
         self.conn.create_gc(gc, pixmap, &CreateGCAux::new())?;
         let bytes: Vec<u8> = pixels.iter().flat_map(|pixel| pixel.to_le_bytes()).collect();
         self.conn.put_image(ImageFormat::Z_PIXMAP, pixmap, gc, SIZE as u16, SIZE as u16, 0, 0, 0, 32, &bytes)?;
-        self.conn.render_create_picture(picture, pixmap, format.id, &render::CreatePictureAux::new())?;
+        self.conn.render_create_picture(picture, pixmap, format, &render::CreatePictureAux::new())?;
         self.conn.render_create_cursor(cursor, picture, HOT as u16, HOT as u16)?;
         self.conn.render_free_picture(picture)?;
         self.conn.free_gc(gc)?;
         self.conn.free_pixmap(pixmap)?;
-        Ok(Some(cursor))
+        Ok(cursor)
     }
 
-    /// How the Render extension knows the screen's kind of pixel, if
-    /// there is a Render extension.
-    fn picture_format(&self) -> Result<Option<render::Pictformat>> {
+    /// The Render extension's kind of pixel with a byte of how opaque,
+    /// which a drawn cursor is made in; None without the extension.
+    fn cursor_format(&self) -> Result<Option<render::Pictformat>> {
         if self.conn.extension_information(render::X11_EXTENSION_NAME)?.is_none() {
             return Ok(None);
         }
-        let visual = self.conn.setup().roots[self.screen].root_visual;
         let formats = self.conn.render_query_pict_formats()?.reply()?;
-        let visuals = formats.screens.get(self.screen).into_iter().flat_map(|screen| &screen.depths).flat_map(|depth| &depth.visuals);
-        Ok(visuals.into_iter().find(|known| known.visual == visual).map(|known| known.format))
+        Ok(formats.formats.iter().find(|format| format.type_ == render::PictType::DIRECT && format.depth == 32 && format.direct.alpha_mask == 0xFF && format.direct.alpha_shift == 24 && format.direct.red_shift == 16).map(|format| format.id))
     }
 
     /// Makes the window, as large as the screen and over everything,
@@ -338,7 +334,13 @@ impl Display {
                 match self.conn.poll_for_event()? {
                     Some(Event::Expose(expose)) if expose.count == 0 => up += 1,
                     Some(other) => self.waiting.push_back(other),
-                    None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    // Woken as soon as the display says anything, not
+                    // some milliseconds after.
+                    None => {
+                        let mut ready = libc::pollfd { fd: self.conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        // SAFETY: one valid descriptor, for a bounded time.
+                        unsafe { libc::poll(&mut ready, 1, 20) };
+                    }
                 }
             }
             self.settle();
@@ -452,18 +454,40 @@ impl Display {
 
     /// Reads the cursors of the theme in use, and the keyboard's layout.
     pub fn prepare(&mut self) -> Result<()> {
+        self.prepare_first()?;
+        self.prepare_rest()
+    }
+
+    /// The keyboard's layout and the crosshair, which is all there is to
+    /// have before the first frame of picking an area: the rest of the
+    /// cursors are read from the theme by `prepare_rest`, once it is up.
+    pub fn prepare_first(&mut self) -> Result<()> {
         let setup = self.conn.setup();
         let (first, last) = (setup.min_keycode, setup.max_keycode);
         let mapping = self.conn.get_keyboard_mapping(first, last - first + 1)?;
         let database = x11rb::resource_manager::new_from_default(&self.conn)?;
         let handle = x11rb::cursor::Handle::new(&self.conn, self.screen, &database)?.reply()?;
+        if let Ok(id) = handle.load_cursor(&self.conn, "crosshair") {
+            if id != 0 {
+                self.cursors.insert(Cursor::Crosshair, id);
+            }
+        }
+        self.theme = Some(handle);
+        let mapping = mapping.reply()?;
+        self.keys = (first, usize::from(mapping.keysyms_per_keycode), mapping.keysyms);
+        Ok(())
+    }
+
+    /// The rest of the cursors, after `prepare_first`. Until they are
+    /// read, one asked for is put on the window once it is.
+    pub fn prepare_rest(&mut self) -> Result<()> {
+        let Some(handle) = self.theme.take() else { return Ok(()) };
         // Each by the names themes give it, the first the theme has: a
         // corner pulled both ways, as Figma shows it, before the old
         // arrows into one corner, which point the wrong way at half the
         // corners.
-        let names: [(Cursor, &[&str]); 9] = [
+        let names: [(Cursor, &[&str]); 8] = [
             (Cursor::Arrow, &["left_ptr"]),
-            (Cursor::Crosshair, &["crosshair"]),
             (Cursor::Move, &["fleur"]),
             (Cursor::Text, &["xterm"]),
             (Cursor::Falling, &["nwse-resize", "bd_double_arrow", "size_fdiag", "bottom_right_corner"]),
@@ -479,8 +503,9 @@ impl Display {
         }
         // Turning drawn by hotshot, a curved arrow bowed out each way a
         // corner can point, as no theme has one; the theme's if it cannot.
+        let format = self.cursor_format().ok().flatten();
         for way in 0..crate::cursors::TURNS {
-            let drawn = self.drawn_cursor(&crate::cursors::turn_image(way)).ok().flatten();
+            let drawn = format.and_then(|format| self.drawn_cursor(format, &crate::cursors::turn_image(way)).ok());
             if let Some(id) = drawn.or_else(|| self.cursors.get(&Cursor::Turn).copied()) {
                 self.cursors.insert(Cursor::TurnAt(way), id);
                 if way == 7 {
@@ -488,8 +513,10 @@ impl Display {
                 }
             }
         }
-        let mapping = mapping.reply()?;
-        self.keys = (first, usize::from(mapping.keysyms_per_keycode), mapping.keysyms);
+        // One asked for before it was read goes on now.
+        if let Some(wanted) = self.cursor.take() {
+            self.set_cursor(wanted);
+        }
         Ok(())
     }
 
@@ -507,6 +534,7 @@ impl Display {
                 }
                 let _ = self.conn.flush();
             }
+            // Wanted even if not yet read: `prepare_rest` puts it on.
             self.cursor = Some(cursor);
         }
     }

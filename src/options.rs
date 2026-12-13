@@ -144,15 +144,15 @@ Look:
                              in the editor, where the dot inside a corner of
                              the selection changes it and K goes through 8,
                              16 and 28. --rounded says the same
-      --dim PERCENT          how much darker what is not selected is made
+      --dim PERCENT          how much darker what is not selected is made,
+                             once an area is dragged out (nothing is before)
       --magnifier            a magnifier beside the pointer while an edge is
                              being placed (config: magnifier = true)
       --windows HOW          before anything is selected, how the window
                              under the pointer, which a click would take,
-                             shows: outline (the default): a line round it,
-                             the screen all dark; bright: undarkened, which
-                             is most of the screen where a window fills it;
-                             off: not at all, and a click takes no window
+                             shows: outline (the default): a line round it;
+                             bright: the same; off: not at all, and a click
+                             takes no window
       --font NAME            the face text is typed in to begin with: geist
                              (sans, the default), instrument-serif (serif),
                              architects-daughter (hand), fira-code (mono)

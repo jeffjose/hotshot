@@ -817,11 +817,20 @@ which is useful for binding to a key.
 
 ## Speed
 
-On a 4K display, the frozen screen appears 3 ms after launch, and
-hotshot responds to the pointer and keys within 10 to 45 ms. The X
+On a 4K display (NVIDIA, X11), the frozen screen is up 15 to 40 ms after
+launch, nearly all of it the X server putting a 4K window up, and
+hotshot responds to the pointer and keys within 30 to 60 ms. The X
 server performs the freeze itself, so no pixels leave the graphics card
-at that point. The pixels are then read in strips, starting with those
-nearest the pointer. `hotshot --benchmark` measures this on your machine.
+at that point, and nothing is darkened until you start dragging out an
+area, so the screen does not flash dark. The pixels are then read in
+strips, starting with those nearest the pointer, and the cursors other
+than the crosshair are loaded once the first frame is up.
+`hotshot --benchmark` measures this on your machine, and `--debug`
+prints when each step finished.
+
+Launched through a mise shim, hotshot starts about 20 ms later than when
+the binary is run directly, so bind your key to the binary's own path
+(`mise which hotshot`).
 
 ## Settings
 
@@ -865,8 +874,11 @@ does on X11. hotshot's own window is an X11 window, so the session needs
 XWayland, which nearly all sessions run. The differences on Wayland are:
 
 - Startup takes as long as the desktop needs to provide the screenshot,
-  rather than three milliseconds, and the desktop may ask for permission
-  first.
+  and the desktop may ask for permission first. GNOME's portal also
+  flashes the screen and plays a shutter sound each time; that is the
+  desktop's doing, not hotshot's. Once the picture arrives, hotshot
+  needs about 60 ms to show it at 4K, most of that decoding the PNG the
+  desktop wrote. `--debug` shows how long the desktop took.
 - It opens one window per monitor, whereas on X11 a single window covers
   them all.
 - On a scaled display, the screenshot has the desktop's logical

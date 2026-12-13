@@ -534,12 +534,23 @@ pub fn open(bytes: &[u8]) -> Option<Photo> {
         let mut reader = decoder.read_info().ok()?;
         let mut data = vec![0; reader.output_buffer_size()?];
         let info = reader.next_frame(&mut data).ok()?;
-        let each = info.color_type.samples();
-        let pixels = data[..info.buffer_size()].chunks_exact(each).map(|pixel| match each {
-            1 | 2 => u32::from(pixel[0]) * 0x010101,
-            _ => u32::from(pixel[0]) << 16 | u32::from(pixel[1]) << 8 | u32::from(pixel[2]),
-        });
-        return Some(Photo { width: info.width as i32, height: info.height as i32, pixels: pixels.collect() });
+        // Made pixels of a row at a time on every core: a whole screen of
+        // them, which a Wayland desktop hands over as a PNG, is a long
+        // while on one.
+        use rayon::prelude::*;
+        let (each, wide) = (info.color_type.samples(), info.width as usize);
+        let mut pixels = vec![0u32; wide * info.height as usize];
+        if wide > 0 {
+            pixels.par_chunks_mut(wide).zip(data[..info.buffer_size()].par_chunks(wide * each)).for_each(|(row, from)| {
+                for (pixel, sample) in row.iter_mut().zip(from.chunks_exact(each)) {
+                    *pixel = match each {
+                        1 | 2 => u32::from(sample[0]) * 0x010101,
+                        _ => u32::from(sample[0]) << 16 | u32::from(sample[1]) << 8 | u32::from(sample[2]),
+                    };
+                }
+            });
+        }
+        return Some(Photo { width: info.width as i32, height: info.height as i32, pixels });
     }
     // The rest, a JPEG, a WebP, an AVIF or a JPEG XL, read as `convert`
     // reads them.
@@ -685,5 +696,20 @@ mod tests {
         let photo = open(&png).unwrap();
         assert_eq!((photo.width, photo.height, photo.pixels), (2, 1, vec![0xFF0000, 0x0000FF]));
         assert!(open(b"not a picture").is_none());
+    }
+
+    /// Read a row at a time on every core, as a screen handed over by a
+    /// Wayland desktop is: each pixel where it was, with and without a
+    /// byte of how opaque.
+    #[test]
+    fn a_screen_sized_png_comes_back_pixel_for_pixel() {
+        let (wide, high) = (641, 37);
+        let pixels: Vec<u32> = (0..wide * high).map(|at| (at as u32).wrapping_mul(2_654_435_761) & 0xFF_FFFF).collect();
+        for alpha in [false, true] {
+            let png = crate::output::encode(wide, high, &pixels.iter().map(|pixel| pixel | 0xFF00_0000).collect::<Vec<u32>>(), alpha).unwrap();
+            let photo = open(&png).unwrap();
+            assert_eq!((photo.width, photo.height), (wide as i32, high as i32));
+            assert!(photo.pixels == pixels, "with alpha {alpha}, the pixels came back changed");
+        }
     }
 }

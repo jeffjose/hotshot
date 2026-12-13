@@ -29,20 +29,24 @@ fn figures(name: &str, times: &mut [Duration]) {
 
 pub fn run(mut display: Display, options: Options, font: JoinHandle<Text>, started: Instant) -> Result<()> {
     let opened = started.elapsed();
-    // As it is done in earnest: frozen by the server, and only then read.
+    // As it is done in earnest: frozen by the server, the keys and the
+    // crosshair read while it puts the window up, and only then read.
     let dim = options.settings.dim.min(100);
-    let by_server = display.freeze(dim)?;
-    let mut frozen = started.elapsed();
-    if by_server {
-        display.prepare()?;
-    }
     let debug = options.debug;
     let trace = |what: &str| {
         if debug {
             eprintln!("hotshot: {:>7.1?} {what}", started.elapsed());
         }
     };
-    trace("frozen, cursors and keys read");
+    let by_server = display.freeze()?;
+    if by_server {
+        display.prepare_first()?;
+    }
+    // In earnest the keyboard is taken here, which waits for the window
+    // to be up as this does.
+    display.sync()?;
+    let mut frozen = started.elapsed();
+    trace("frozen, keys and crosshair read");
     let (width, height) = (display.width, display.height);
     let (monitors, windows, pointer) = (display.monitors(), display.windows(), display.pointer());
     let mut shot = display.buffer();
@@ -53,13 +57,13 @@ pub fn run(mut display: Display, options: Options, font: JoinHandle<Text>, start
         (true, Some(segment)) => Strips::new(segment, width, height, pointer.1),
         _ => {
             shot = display.capture()?;
-            canvas::darken_into(&mut dimmed, &shot, 256 - dim * 256 / 100);
-            canvas::copy_into(&mut frame, &dimmed);
+            canvas::copy_into(&mut frame, &shot);
             if !by_server {
                 display.show(&frame)?;
                 frozen = started.elapsed();
-                display.prepare()?;
+                display.prepare_first()?;
             }
+            canvas::darken_into(&mut dimmed, &shot, 256 - dim * 256 / 100);
             let mut all = Strips::new(0, width, height, 0);
             all.have_all();
             all
@@ -86,7 +90,11 @@ pub fn run(mut display: Display, options: Options, font: JoinHandle<Text>, start
             editor.draw(&mut back);
             let parts = strips.changed(&back, &mut frame);
             display.present(&frame, &parts)?;
-            answering.get_or_insert(started.elapsed());
+            if answering.is_none() {
+                answering = Some(started.elapsed());
+                // As in earnest, the rest of the cursors once it is up.
+                display.prepare_rest()?;
+            }
         }
         longest = longest.max(began.elapsed());
         if strips.done() {
