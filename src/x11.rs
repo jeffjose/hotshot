@@ -539,6 +539,25 @@ impl Display {
         }
     }
 
+    /// How large the letters of the interface are, as asked for or as the
+    /// desktop has its own; or nothing, where neither says.
+    pub fn ui_said(&self) -> Option<u32> {
+        let asked = UI_SCALE.get().copied();
+        let desktop = if asked.is_some() { None } else { self.resources().as_deref().and_then(dots_in) };
+        crate::editor::interface_px(asked, desktop)
+    }
+
+    /// The same on a monitor so high, by which it goes where nothing says.
+    pub fn ui_px(&self, monitor_height: i32) -> u32 {
+        self.ui_said().unwrap_or_else(|| crate::editor::ui_px(monitor_height))
+    }
+
+    /// What the desktop has said of itself, for every program to read.
+    fn resources(&self) -> Option<String> {
+        let reply = self.conn.get_property(false, self.root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&reply.value).into_owned())
+    }
+
     /// Where the pointer is.
     pub fn pointer(&self) -> (i32, i32) {
         let asked = self.conn.query_pointer(self.root).ok().and_then(|cookie| cookie.reply().ok());
@@ -925,6 +944,28 @@ pub fn put(conn: &RustConnection, window: Window, gc: Gcontext, deep: bool, widt
 pub fn deep_visual(conn: &RustConnection, screen: usize) -> Option<Visualid> {
     let depth = conn.setup().roots[screen].allowed_depths.iter().find(|depth| depth.depth == 32)?;
     depth.visuals.iter().find(|visual| visual.class == VisualClass::TRUE_COLOR && visual.red_mask == 0xFF0000).map(|visual| visual.visual_id)
+}
+
+/// How large the interface was asked to be, if it was.
+pub static UI_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+/// How many dots to an inch letters are drawn at, of what the desktop
+/// says of itself: its `Xft.dpi`, which is its scaling, whatever the
+/// screen measures.
+fn dots_in(resources: &str) -> Option<f32> {
+    let dots = resources.lines().find_map(|line| line.strip_prefix("Xft.dpi:"))?.trim().parse::<f32>().ok()?;
+    (48.0..=480.0).contains(&dots).then_some(dots)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_desktops_scaling_is_read_from_what_it_says_of_itself() {
+        use super::dots_in;
+        assert_eq!(dots_in("Xcursor.size:\t24\nXft.dpi:\t96\nXft.rgba:\trgb\n"), Some(96.0));
+        assert_eq!(dots_in("Xft.dpi: 144"), Some(144.0));
+        assert_eq!((dots_in(""), dots_in("Xft.dpi: lots"), dots_in("Xft.dpi: 0")), (None, None, None));
+    }
 }
 
 /// Whether a key's symbol is an Alt key's, or Meta's, which some

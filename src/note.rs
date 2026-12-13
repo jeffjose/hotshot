@@ -315,7 +315,7 @@ fn show(Told { mut said, at, size, thumb, kept }: Told) -> Result<()> {
         i64::from(shared.w.max(0)) * i64::from(shared.h.max(0))
     });
     let monitor = monitor.unwrap_or(Rect::new(0, 0, display.width, display.height));
-    let px = crate::editor::ui_px(monitor.h);
+    let px = display.ui_px(monitor.h);
 
     // One that nobody manages: over everything, with nothing round it, and
     // given no keys. And one that keeps how opaque each pixel is, where

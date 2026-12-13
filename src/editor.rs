@@ -5,6 +5,7 @@
 //! what lets it be tried, and timed, without a display at all.
 
 use std::ops::DerefMut;
+use std::rc::Rc;
 
 use crate::canvas::{self, Canvas, Rect};
 use crate::shapes::{self, Shape, Tool};
@@ -191,6 +192,9 @@ pub struct Settings {
     pub windows: Windows,
     /// How much darker what is not selected is made, as a percentage.
     pub dim: u32,
+    /// How large the letters of the interface are, in pixels, as the
+    /// display says once it is open; by how high the screen is, without.
+    pub ui: Option<u32>,
     /// The radius of a rectangle's corners, in pixels of a screen 1080 high.
     pub radius: f32,
     /// The radius of the corners of the picture itself, in the same
@@ -248,7 +252,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { accent: 0x3E63DD, color: RED, size: 1, magnifier: false, windows: Windows::Outline, dim: 50, radius: 6.0, corners: 0.0, filled: false, fill: None, border: None, face: 0, frame: Frame::default(), photo: None, places: Vec::new(), folders: Vec::new(), named: 0, place: 0, enter: Finish { copy: true, ..Finish::NONE }, aspect: None, fixed: None, recording: false, fetch: false, opacity: 256, dashed: false, tool: Tool::Select, heads: [false, true], square: false, keep_bar: false, format: crate::output::Format::Png, convert: crate::convert::Settings::default() }
+        Settings { accent: 0x3E63DD, color: RED, size: 1, magnifier: false, windows: Windows::Outline, dim: 50, ui: None, radius: 6.0, corners: 0.0, filled: false, fill: None, border: None, face: 0, frame: Frame::default(), photo: None, places: Vec::new(), folders: Vec::new(), named: 0, place: 0, enter: Finish { copy: true, ..Finish::NONE }, aspect: None, fixed: None, recording: false, fetch: false, opacity: 256, dashed: false, tool: Tool::Select, heads: [false, true], square: false, keep_bar: false, format: crate::output::Format::Png, convert: crate::convert::Settings::default() }
     }
 }
 
@@ -481,6 +485,23 @@ const GROUPS: [&[Button]; 5] = [
     &[Button::Save, Button::Places, Button::Copy],
 ];
 
+/// The picture at a moment, to come back to with undo: what is drawn on
+/// it, and how it is set. A photograph behind it is shared, not copied.
+struct Step {
+    shapes: Vec<Shape>,
+    frame: Frame,
+    corners: f32,
+    photo: Option<Rc<Photo>>,
+}
+
+/// Whether two photographs are the one photograph, or there is neither.
+fn same(a: &Option<Rc<Photo>>, b: &Option<Rc<Photo>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// The tools that share a button of the bar, which is whichever of them
 /// was last in hand, and lists the rest when it is clicked.
 const FAMILIES: [&[Tool]; 4] = [&[Tool::Arrow, Tool::Line], &[Tool::Rect, Tool::Ellipse], &[Tool::Pen, Tool::Marker], &[Tool::Blur, Tool::Spotlight, Tool::Zoom]];
@@ -572,7 +593,6 @@ impl Button {
             Button::Frame => Some("Backdrop"),
             Button::Save => Some("Save"),
             Button::Copy => Some("Copy"),
-            Button::Look(look) => Some(LOOKS[usize::from(look)].0),
             _ => None,
         }
     }
@@ -625,9 +645,9 @@ impl Button {
             Button::Places => ("Where Save saves to", ""),
             Button::Copy => ("Copy", "Ctrl+C"),
             Button::Design => ("Open in the design editor", "Ctrl+E"),
-            Button::Look(0) => ("A border and no fill", "F"),
-            Button::Look(1) => ("A fill and no border", "F"),
-            Button::Look(_) => ("A fill and a border", "F"),
+            Button::Look(0) => ("Outline", "F"),
+            Button::Look(1) => ("Filled", "F"),
+            Button::Look(_) => ("Outline and filled", "F"),
             Button::Family(_) => ("Tools", ""),
             Button::More => ("More", ""),
         }
@@ -865,8 +885,11 @@ pub struct Editor {
     /// The radius of the picture's corners, in pixels of a screen 1080 high.
     corners: f32,
     shapes: Vec<Shape>,
-    undo: Vec<Vec<Shape>>,
-    redo: Vec<Vec<Shape>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The picture as it was when its frame or its corners were taken hold
+    /// of, until they are let go.
+    held: Option<Step>,
     /// The shape picked out with the move tool.
     selected: Vec<usize>,
     /// The shape the pointer is over, with the move tool.
@@ -902,7 +925,7 @@ pub struct Editor {
     /// What the picture is set on, and how.
     frame: Frame,
     /// The photograph it is set on, when it is set on one.
-    photo: Option<Photo>,
+    photo: Option<Rc<Photo>>,
     /// A photograph is wanted, of about this size: for whoever has the
     /// network to fetch.
     wish: Option<(i32, i32)>,
@@ -988,8 +1011,21 @@ pub struct Editor {
     dirty: bool,
 }
 
+/// How large the letters of the interface are, going by how high the
+/// screen is alone: where the desktop does not say, and for how large
+/// what is drawn on the picture is.
 pub(crate) fn ui_px(monitor_height: i32) -> u32 {
     (monitor_height.max(0) as u32 / 90).clamp(13, 30)
+}
+
+/// How large they are: so many times 13 pixels, where that was `asked`
+/// for; or as many dots to an inch as the `desktop` draws its own letters
+/// at, 96 being once. A large 4K screen at 100% has 96, and letters no
+/// larger than a small one's: going by its height, they were twice as
+/// large as everything round them.
+/// Nothing, where neither says: each monitor's height does then.
+pub fn interface_px(asked: Option<f32>, desktop: Option<f32>) -> Option<u32> {
+    asked.or(desktop.map(|dots| dots / 96.0)).map(|times| ((13.0 * times).round() as u32).clamp(10, 52))
 }
 
 /// The color for an icon on the accent: white, or near black on an
@@ -1222,7 +1258,7 @@ impl Editor {
             sizing: None,
             sized: 0,
             photos: u32::from(photo.is_some()),
-            photo,
+            photo: photo.map(Rc::new),
             wish,
             look: None,
             more: false,
@@ -1265,6 +1301,7 @@ impl Editor {
             shapes: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            held: None,
             selected: Vec::new(),
             hovered: None,
             scaling: None,
@@ -1309,7 +1346,15 @@ impl Editor {
         }
     }
 
-    /// How large everything drawn is, against a screen 1080 high.
+    /// How large the letters of the interface are, and everything of it
+    /// by them.
+    fn ui(&self) -> u32 {
+        self.settings.ui.unwrap_or_else(|| ui_px(self.monitor().h))
+    }
+
+    /// How large everything drawn is, against a screen 1080 high: what is
+    /// on the picture, and not the interface, so that a picture taken again
+    /// comes out as it did.
     fn scale(&self) -> f32 {
         ui_px(self.monitor().h) as f32 / 13.0
     }
@@ -1372,7 +1417,7 @@ impl Editor {
 
     fn layout(&mut self) -> Layout {
         let monitor = self.monitor();
-        let px = ui_px(monitor.h);
+        let px = self.ui();
         let (pad, side) = (px as i32 / 2, px as i32 * 9 / 4);
         let mut layout = Layout { px, side, ..Layout::default() };
         let Some(selection) = self.selection else { return layout };
@@ -1902,14 +1947,14 @@ impl Editor {
 
     /// The box drawn round a shape: all of it, and a little room.
     fn frame_of(&mut self, index: usize) -> Rect {
-        let room = (ui_px(self.monitor().h) as i32 / 4).max(3);
+        let room = (self.ui() as i32 / 4).max(3);
         self.shapes[index].bounds(&mut self.text).inflate(room)
     }
 
     /// The same of a shape as if it were not turned: what it is sized by,
     /// along its own sides.
     fn local_frame_of(&mut self, index: usize) -> Rect {
-        let room = (ui_px(self.monitor().h) as i32 / 4).max(3);
+        let room = (self.ui() as i32 / 4).max(3);
         self.shapes[index].local_bounds(&mut self.text).inflate(room)
     }
 
@@ -1927,7 +1972,7 @@ impl Editor {
         if !self.shapes[index].turns() {
             return Vec::new();
         }
-        let out = (ui_px(self.monitor().h) as f32 * 0.6).max(8.0);
+        let out = (self.ui() as f32 * 0.6).max(8.0);
         let angle = self.shapes[index].angle;
         [(-1, -1), (1, -1), (-1, 1), (1, 1)]
             .into_iter()
@@ -1962,7 +2007,7 @@ impl Editor {
                 let (a, b, middle) = (shape.points[0], shape.points[1], shape.middle());
                 let mut ends = vec![at(0), at(1)];
                 // Not an elbow, which goes its own way round its corner.
-                if !shape.elbow && (a.0 - b.0).hypot(a.1 - b.1) >= 3.0 * ui_px(self.monitor().h) as f32 {
+                if !shape.elbow && (a.0 - b.0).hypot(a.1 - b.1) >= 3.0 * self.ui() as f32 {
                     ends.push((2, (middle.0.round() as i32, middle.1.round() as i32)));
                 }
                 ends
@@ -1984,7 +2029,7 @@ impl Editor {
     /// selection too small to have them, or while it is being reshaped.
     fn curves(&self) -> Option<[(i32, i32, (i32, i32)); 4]> {
         let area = self.selection?;
-        let least = ui_px(self.monitor().h) as i32;
+        let least = self.ui() as i32;
         let busy = matches!(self.drag, Drag::Select { begun: true, .. } | Drag::Move { .. } | Drag::Resize { .. } | Drag::Draw { .. });
         if self.tool != Tool::Select || busy || area.w.min(area.h) < least * 4 {
             return None;
@@ -2011,7 +2056,7 @@ impl Editor {
     fn rounders(&self, index: usize) -> Option<[(i32, i32, (i32, i32)); 4]> {
         let shape = &self.shapes[index];
         let (left, top, width, height) = shape.frame();
-        let least = ui_px(self.monitor().h) as f32;
+        let least = self.ui() as f32;
         if !matches!(shape.tool, Tool::Rect | Tool::Spotlight) || shape.angle != 0.0 || width.min(height) < least * 3.0 {
             return None;
         }
@@ -2538,7 +2583,7 @@ impl Editor {
     fn align(&mut self, moving: [bool; 4], whole: bool, kept: bool) {
         let Some(mut area) = self.selection else { return };
         let (pixels, (width, height)) = (&self.shot.pixels, (self.shot.width, self.shot.height));
-        let least = (ui_px(self.monitor().h) as i32 * 2).max(16);
+        let least = (self.ui() as i32 * 2).max(16);
         for across in [true, false] {
             let (sides, edges, span) = match across {
                 true => ([(0, area.x), (1, area.right())], &self.edges.0, (area.y, area.bottom())),
@@ -2735,6 +2780,11 @@ impl Editor {
             }
             Target::Inside => return self.pressed_inside(at, double),
         }
+        // The frame or the corners taken hold of: as they were, for undo,
+        // if the drag comes to anything.
+        if matches!(self.drag, Drag::Room { .. } | Drag::FrameCorner { .. } | Drag::Curve { .. }) {
+            self.held = Some(self.step());
+        }
         Outcome::Continue
     }
 
@@ -2829,6 +2879,9 @@ impl Editor {
     /// The left button let go.
     pub fn released(&mut self) -> Outcome {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if let Some(before) = self.held.take() {
+            self.reset_from(before);
+        }
         self.lines.clear();
         self.dirty = true;
         let mut outcome = Outcome::Continue;
@@ -3146,8 +3199,10 @@ impl Editor {
                 // next, and round again to square; one that is none of
                 // them, set by hand, goes to square first.
                 'k' => {
+                    let before = self.step();
                     let at = CORNERS.iter().position(|&radius| radius == self.corners);
                     self.corners = at.map_or(0.0, |at| CORNERS[(at + 1) % CORNERS.len()]);
+                    self.reset_from(before);
                 }
                 'i' => (self.pipette, self.popup) = (!self.pipette, None),
                 // With the frame box open, 1 to 8 are its windows.
@@ -3677,7 +3732,7 @@ impl Editor {
                     .collect();
                 let area = self.selection.map(|area| [area.x as f32, area.y as f32, area.right() as f32, area.bottom() as f32]);
                 // About 20 apart on a screen 1080 high, more on larger.
-                let gap = (ui_px(self.monitor().h) * 3 / 2) as f32;
+                let gap = (self.ui() * 3 / 2) as f32;
                 spacing::beside(me, &others, area, gap)
             }
         };
@@ -3863,12 +3918,45 @@ impl Editor {
         self.dirty = true;
     }
 
-    /// Keeps the shapes as they are, to come back to with undo.
+    /// The picture as it is now: what is drawn on it, and how it is set.
+    fn step(&self) -> Step {
+        Step { shapes: self.shapes.clone(), frame: self.frame, corners: self.corners, photo: self.photo.clone() }
+    }
+
+    /// Keeps the picture as it is, to come back to with undo.
     /// Anything done but moving the last copies made forgets them.
     fn checkpoint(&mut self) {
-        self.undo.push(self.shapes.clone());
+        self.undo.push(self.step());
         self.redo.clear();
         self.repeat = None;
+    }
+
+    /// Keeps the picture as it was before how it is set was changed, if it
+    /// has been: one step to undo, as anything drawn is.
+    fn reset_from(&mut self, before: Step) {
+        if (before.frame, before.corners) != (self.frame, self.corners) || !same(&before.photo, &self.photo) {
+            self.undo.push(before);
+            self.redo.clear();
+            self.repeat = None;
+        }
+        self.dirty = true;
+    }
+
+    /// The picture put back as it was at a step, and the step it was at.
+    fn go_to(&mut self, step: Step) -> Step {
+        let now = self.step();
+        // A window round it takes the title bar it had off the area, and
+        // gives it back.
+        if step.frame.window != self.frame.window {
+            self.set_window(step.frame.window);
+        }
+        if !same(&step.photo, &self.photo) {
+            (self.photos, self.look) = (self.photos + 1, None);
+        }
+        (self.shapes, self.frame, self.corners, self.photo) = (step.shapes, step.frame, step.corners, step.photo);
+        self.selected.clear();
+        self.dirty = true;
+        now
     }
 
     /// The same, for shapes about to be moved: the last copies made, if
@@ -3889,8 +3977,8 @@ impl Editor {
         self.commit_text();
         self.repeat = None;
         if let Some(before) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.shapes, before));
-            self.selected.clear();
+            let now = self.go_to(before);
+            self.redo.push(now);
         }
     }
 
@@ -3898,8 +3986,8 @@ impl Editor {
         self.commit_text();
         self.repeat = None;
         if let Some(after) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.shapes, after));
-            self.selected.clear();
+            let now = self.go_to(after);
+            self.undo.push(now);
         }
     }
 
@@ -3913,15 +4001,25 @@ impl Editor {
         // things put on it: they are set, and the box stays open for
         // the next of them, but for the folder, which is one choice.
         match cell {
-            Cell::Backdrop(0) => self.frame.backdrop = Backdrop::None,
-            Cell::Backdrop(which) => {
-                self.frame.backdrop = Backdrop::Gradient(which - 1);
-                // A backdrop with no room round the picture is not seen.
-                self.frame.pad = (self.frame.pad.0.max(PADS[2]), self.frame.pad.1.max(PADS[2]));
+            Cell::Backdrop(_) | Cell::Shadow | Cell::Shade(_) | Cell::Window(_) => {
+                let before = self.step();
+                match cell {
+                    // And the room that was made for it goes with it, or
+                    // the picture would be left with nothing all round it.
+                    // A shadow and a window have what they need regardless.
+                    Cell::Backdrop(0) => (self.frame.backdrop, self.frame.pad) = (Backdrop::None, (0, 0)),
+                    Cell::Backdrop(which) => {
+                        self.frame.backdrop = Backdrop::Gradient(which - 1);
+                        // A backdrop with no room round the picture is not seen.
+                        self.frame.pad = (self.frame.pad.0.max(PADS[2]), self.frame.pad.1.max(PADS[2]));
+                    }
+                    Cell::Shadow => self.frame.shadow = if self.frame.shadow.on() { Shadow::NONE } else { Shadow::named(frame::SHADOW).expect("the usual shadow is one of them") },
+                    Cell::Shade(which) => self.frame.shadow = Shadow::of_preset(which),
+                    Cell::Window(which) => self.set_window(crate::chrome::CHOICES[which.min(crate::chrome::CHOICES.len() - 1)]),
+                    _ => {}
+                }
+                self.reset_from(before);
             }
-            Cell::Shadow => self.frame.shadow = if self.frame.shadow.on() { Shadow::NONE } else { Shadow::named(frame::SHADOW).expect("the usual shadow is one of them") },
-            Cell::Shade(which) => self.frame.shadow = Shadow::of_preset(which),
-            Cell::Window(which) => self.set_window(crate::chrome::CHOICES[which.min(crate::chrome::CHOICES.len() - 1)]),
             Cell::More => self.more = !self.more,
             // Asked for here, fetched by whoever has the network, and
             // set behind the picture when it comes.
@@ -4017,7 +4115,8 @@ impl Editor {
     /// picture is set on it, with room round it to see it by.
     pub fn photo_arrived(&mut self, photo: Option<Photo>) {
         if let Some(photo) = photo {
-            self.photo = Some(photo);
+            self.checkpoint();
+            self.photo = Some(Rc::new(photo));
             // Another photograph, though it may be the size of the last:
             // what was made of the last is out of date.
             self.photos += 1;
@@ -4077,7 +4176,7 @@ impl Editor {
         if self.frame.backdrop == Backdrop::None || self.selection.is_none() || self.tool != Tool::Select {
             return None;
         }
-        let (rect, least) = (self.frame_rect(), ui_px(self.monitor().h) as i32);
+        let (rect, least) = (self.frame_rect(), self.ui() as i32);
         let inset = ((self.frame.radius as f32 * self.scale()).round() as i32).max(least).min(rect.w.min(rect.h) / 2);
         Some((rect.x + inset, rect.y + inset))
     }
@@ -4205,7 +4304,7 @@ impl Editor {
             }
             let picture = std::mem::take(&mut pixels);
             let title = self.title().unwrap_or_default();
-            (wide, high, pixels) = frame::set(self.frame, &picture, area.w, area.h, self.corner_radius(), self.scale(), self.photo.as_ref(), &title, Some(&mut self.text));
+            (wide, high, pixels) = frame::set(self.frame, &picture, area.w, area.h, self.corner_radius(), self.scale(), self.photo.as_deref(), &title, Some(&mut self.text));
             clear = self.frame.is_clear() || (self.frame.backdrop == Backdrop::Photo && self.photo.is_none());
         }
         // A zoom may reach past the selection, and past the frame: the
@@ -4379,7 +4478,7 @@ impl Editor {
                 // see-through, which is what its window's bar is made to
                 // go with.
                 let under: Vec<u32> = canvas::crop(&self.shot.pixels, self.shot.width, area).iter().map(|pixel| pixel & 0xFF_FFFF).collect();
-                let (wide, _, pixels) = frame::set(self.frame, &under, area.w, area.h, radius, scale, self.photo.as_ref(), title.as_deref().unwrap_or(""), Some(&mut self.text));
+                let (wide, _, pixels) = frame::set(self.frame, &under, area.w, area.h, radius, scale, self.photo.as_deref(), title.as_deref().unwrap_or(""), Some(&mut self.text));
                 self.surround = Some((made_from, wide, pixels));
             }
             if let Some((_, wide, pixels)) = &self.surround {
@@ -4390,7 +4489,7 @@ impl Editor {
                 // squares: and a shadow falls on them where it would be
                 // lost on the darkened screen.
                 if self.frame.backdrop == Backdrop::None || (self.frame.backdrop == Backdrop::Photo && self.photo.is_none()) {
-                    let square = (ui_px(self.monitor().h) as i32 * 3 / 4).max(6);
+                    let square = (self.ui() as i32 * 3 / 4).max(6);
                     for y in part.y..part.bottom() {
                         for x in part.x..part.right() {
                             let light = ((x - left) / square + (y - top) / square) % 2 == 0;
@@ -5518,13 +5617,13 @@ impl Editor {
     /// Sets the picture on a photograph from before, in the frame it
     /// already has, the room round it as it is.
     pub fn set_photo(&mut self, photo: Photo) {
-        (self.photo, self.frame.backdrop, self.look, self.dirty) = (Some(photo), Backdrop::Photo, None, true);
+        (self.photo, self.frame.backdrop, self.look, self.dirty) = (Some(Rc::new(photo)), Backdrop::Photo, None, true);
         self.photos += 1;
     }
 
     /// The photograph the picture is set on, if it is set on one.
     pub fn photo(&self) -> Option<&Photo> {
-        self.photo.as_ref().filter(|_| self.frame.backdrop == Backdrop::Photo)
+        self.photo.as_deref().filter(|_| self.frame.backdrop == Backdrop::Photo)
     }
 
     /// What it takes to come back to this picture and go on with it:
@@ -6139,6 +6238,12 @@ mod tests {
         drag(&mut editor, dot, (dot.0 - 90, dot.1 - 90));
         assert_eq!(editor.corner_radius(), 0);
 
+        // Each of those is a step to undo, K four times and the dot twice,
+        // before the two shapes are.
+        for _ in 0..6 {
+            editor.key(Key::Char('z'), Mods { shift: false, ctrl: true, alt: false });
+            assert_eq!(editor.shapes.len(), 2);
+        }
         editor.key(Key::Char('z'), Mods { shift: false, ctrl: true, alt: false });
         editor.key(Key::Char('z'), Mods { shift: false, ctrl: true, alt: false });
         assert!(editor.shapes.is_empty());
@@ -7679,6 +7784,109 @@ mod tests {
         editor.key(Key::Char('r'), PLAIN);
         drag(&mut editor, (600, 300), (700, 400));
         assert_eq!((editor.shapes[1].filled, editor.shapes[1].border, editor.shapes[1].fill), (true, true, 0xFFE629));
+    }
+
+    #[test]
+    fn the_interface_is_as_large_as_the_desktops_own_and_what_is_drawn_stays_as_it_was() {
+        // 100% is the size of a small screen's, however high this one is;
+        // 200% twice that; what is asked for comes before either.
+        assert_eq!(interface_px(None, Some(96.0)), Some(13));
+        assert_eq!(interface_px(None, Some(192.0)), Some(26));
+        assert_eq!(interface_px(Some(1.5), Some(96.0)), Some(20));
+        assert_eq!(interface_px(None, None), None);
+        // On a 4K screen at 100%, the bars are as they are on a small one,
+        // with the tool in hand and with a box picked out.
+        let bars = |width: i32, ui: Option<u32>| {
+            let mut editor = editor(width, width * 9 / 16);
+            editor.settings.ui = ui;
+            drag(&mut editor, (width / 4, width / 8), (width * 3 / 4, width * 3 / 8));
+            editor.key(Key::Char('r'), PLAIN);
+            drag(&mut editor, (width / 2, width / 4), (width / 2 + 200, width / 4 + 100));
+            let layout = editor.layout();
+            let (bar, tray) = (layout.bar.unwrap(), layout.tray.unwrap());
+            ((bar.w, bar.h), (tray.w, tray.h), editor.shapes[0].stroke)
+        };
+        let (small, large, guessed) = (bars(1920, None), bars(3840, Some(13)), bars(3840, None));
+        assert_eq!((large.0, large.1), (small.0, small.1));
+        assert!(guessed.0 .0 > large.0 .0 * 3 / 2);
+        assert_eq!(large.2, guessed.2, "a line is as wide as it was");
+        // And the bar over a box is no wider than what is on it: icons.
+        assert!(small.1 .0 < 13 * 30, "{:?}", small.1);
+    }
+
+    #[test]
+    fn a_backdrop_is_undone_and_none_leaves_nothing_of_it() {
+        let ctrl = Mods { ctrl: true, ..PLAIN };
+        let mut editor = editor(1600, 900);
+        drag(&mut editor, (100, 100), (899, 699));
+        editor.key(Key::Char('r'), PLAIN);
+        drag(&mut editor, (300, 300), (500, 400));
+        let drawn = editor.undo.len();
+        // Set on a backdrop, and another, and given a shadow: a step each.
+        editor.choose(Cell::Backdrop(1));
+        editor.choose(Cell::Backdrop(2));
+        editor.choose(Cell::Shadow);
+        assert_eq!(editor.undo.len(), drawn + 3);
+        // One chosen again is nothing done.
+        editor.choose(Cell::Backdrop(2));
+        assert_eq!(editor.undo.len(), drawn + 3);
+        editor.key(Key::Char('z'), ctrl);
+        assert!(!editor.frame.shadow.on());
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!(editor.frame.backdrop, Backdrop::Gradient(0));
+        editor.key(Key::Char('z'), ctrl);
+        assert!(editor.is_plain() && editor.shapes.len() == 1, "the box drawn before it is still there");
+        editor.key(Key::Char('z'), Mods { shift: true, ..ctrl });
+        assert_eq!(editor.frame.backdrop, Backdrop::Gradient(0));
+        // None: no room left round the picture, which is as it was.
+        editor.choose(Cell::Backdrop(0));
+        assert!(editor.is_plain());
+        let (area, wide, high, ..) = editor.framed().unwrap();
+        assert_eq!((wide, high), (area.w, area.h));
+        editor.key(Key::Char('z'), ctrl);
+        assert!(!editor.is_plain());
+    }
+
+    #[test]
+    fn the_rest_of_how_a_picture_is_set_is_undone_too() {
+        let ctrl = Mods { ctrl: true, ..PLAIN };
+        let mut editor = editor(1600, 900);
+        drag(&mut editor, (300, 200), (1100, 600));
+        // Its corners, by K and by the dot in one of them.
+        editor.key(Key::Char('k'), PLAIN);
+        let round = editor.corners;
+        assert!(round > 0.0);
+        let dot = editor.curves().unwrap()[0].2;
+        drag(&mut editor, dot, (dot.0 + 40, dot.1 + 40));
+        assert!(editor.corners > round);
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!(editor.corners, round);
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!((editor.corners, editor.undo.len()), (0.0, 0));
+        // The room, dragged: one step, however far; a click on it, none.
+        editor.choose(Cell::Backdrop(1));
+        let (before, steps) = (editor.frame.pad, editor.undo.len());
+        let edge = (editor.frame_rect().x + 10, 400);
+        drag(&mut editor, edge, (edge.0 - 80, 400));
+        assert!(editor.frame.pad.0 > before.0);
+        assert_eq!(editor.undo.len(), steps + 1);
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!(editor.frame.pad, before);
+        click(&mut editor, edge, 90_000);
+        assert_eq!(editor.undo.len(), steps);
+        // A photograph, and the one before it back again.
+        let photo = |color: u32| Some(Photo { width: 2, height: 2, pixels: vec![color; 4] });
+        editor.photo_arrived(photo(1));
+        editor.photo_arrived(photo(2));
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!(editor.photo().unwrap().pixels[0], 1);
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!(editor.frame.backdrop, Backdrop::Gradient(0));
+        // And a window round it.
+        editor.choose(Cell::Window(0));
+        assert_ne!(editor.frame.window, frame::Window::None);
+        editor.key(Key::Char('z'), ctrl);
+        assert_eq!(editor.frame.window, frame::Window::None);
     }
 
     #[test]

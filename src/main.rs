@@ -173,6 +173,9 @@ fn main() -> ExitCode {
 
 fn run(mut options: Options, started: Instant) -> x11::Result<ExitCode> {
     DEBUGGING.store(options.debug, std::sync::atomic::Ordering::Relaxed);
+    if let Some(scale) = options.ui_scale {
+        let _ = x11::UI_SCALE.set(scale);
+    }
     // What Save writes, and how, to begin with in capture mode.
     (options.settings.format, options.settings.convert) = (options.format, options.convert);
     let trace = |what: &str| debug!("{what}");
@@ -321,6 +324,7 @@ fn run(mut options: Options, started: Instant) -> x11::Result<ExitCode> {
     }
     // What the last one left to say is not to be in this picture.
     note::dismiss(&display)?;
+    options.settings.ui = display.ui_said();
     trace("display opened");
     // The pointer as it is now, before it is made hotshot's own: to go
     // in the picture if it is wanted there, now or by the button for it.

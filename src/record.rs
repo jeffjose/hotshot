@@ -502,7 +502,7 @@ pub fn run(area: Rect, options: &Options, mut text: Text) -> Result<PathBuf> {
     let conn = &display.conn;
     let composited = conn.get_selection_owner(conn.intern_atom(false, format!("_NET_WM_CM_S{}", display.screen).as_bytes())?.reply()?.atom)?.reply()?.owner != x11rb::NONE;
     let deep = x11::deep_visual(conn, display.screen).filter(|_| composited);
-    let px = ((display.height as f32 / 1080.0 * 15.0).round() as u32).max(13);
+    let px = display.ui_px(display.height) * 15 / 13;
     let thick = (px as i32 / 6).max(2);
     let mut sides = Vec::new();
     for side in [Rect::new(area.x - thick, area.y - thick, area.w + 2 * thick, thick), Rect::new(area.x - thick, area.bottom(), area.w + 2 * thick, thick), Rect::new(area.x - thick, area.y, thick, area.h), Rect::new(area.right(), area.y, thick, area.h)] {

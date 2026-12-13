@@ -39,6 +39,10 @@
 # high; 0 for square ones.
 # corner-radius = 6
 
+# How large the buttons and words are: 1 for a desktop at 100%, 1.25 a
+# quarter larger; or "auto", as large as the desktop draws its own.
+# ui-scale = "auto"
+
 # How much darker what is not selected is made, as a percentage, once
 # an area is being dragged out; before that nothing is darkened.
 # dim = 50

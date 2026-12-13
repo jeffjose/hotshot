@@ -77,6 +77,14 @@ as the list opens; the kind chosen is kept for next time, as the folder
 is. Fine-tune…, at its end, opens the picture in a window of its own to
 try each kind's settings side by side, and converts it into the folder.
 
+Undo takes back how the picture is set as well as what is drawn on it:
+its backdrop, room, shadow, window and rounded corners. The first choice
+under Backdrop is none, which leaves the picture as it was taken.
+
+The buttons and words are as large as your desktop draws its own, by its
+scaling. If you would have them another size, put `ui-scale = 1.25` in
+the config file, or pass `--ui-scale`.
+
 `hotshot --help` lists every option and key.
 
 ## Drawing

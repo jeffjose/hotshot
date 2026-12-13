@@ -48,7 +48,7 @@ const CHOICES: [(&str, &[&str]); 7] = [
 /// end the tray by.
 pub fn menu(display: &Display, text: &mut Text, at: (i32, i32), leaving: bool) -> Result<Option<&'static [&'static str]>> {
     let conn = &display.conn;
-    let px = ((display.height as f32 / 1080.0 * 14.0).round() as u32).max(13);
+    let px = display.ui_px(display.height) * 14 / 13;
     let (pad, row) = (px as i32 * 3 / 4, Text::line_height(px) + px as i32 * 2 / 3);
     let recording = record::running().is_some();
     let choices: Vec<(&str, &'static [&'static str])> = CHOICES.iter().filter(|(name, _)| leaving || *name != "Quit").map(|&(name, told)| (if recording && told == ["--record"] { "Stop recording" } else { name }, told)).collect();

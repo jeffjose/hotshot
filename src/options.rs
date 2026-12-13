@@ -144,6 +144,9 @@ Look:
                              in the editor, where the dot inside a corner of
                              the selection changes it and K goes through 8,
                              16 and 28. --rounded says the same
+      --ui-scale SCALE       how large the buttons and words are, 0.75 to 4:
+                             1 is for a desktop at 100%. auto (the default)
+                             is as large as the desktop draws its own
       --dim PERCENT          how much darker what is not selected is made,
                              once an area is dragged out (nothing is before)
       --magnifier            a magnifier beside the pointer while an edge is
@@ -357,6 +360,9 @@ pub struct Options {
     pub clip_file: Option<PathBuf>,
     /// What another hotshot left to be said in a note, where it is kept.
     pub note: Option<PathBuf>,
+    /// How many times its usual size the interface is, instead of what the
+    /// desktop says.
+    pub ui_scale: Option<f32>,
     /// Pictures to try the settings of each kind of file on, in a window
     /// of their own, and convert; and a folder to write into instead of
     /// beside each.
@@ -444,6 +450,7 @@ fn defaults() -> Options {
         clip: None,
         clip_file: None,
         note: None,
+        ui_scale: None,
         fine_tune: false,
         into: None,
         record: false,
@@ -500,7 +507,7 @@ fn pair(text: &str, mark: char) -> Option<(i32, i32)> {
 }
 
 fn takes_value(name: &str) -> bool {
-    ["show", "at", "clip", "fps", "record-format", "duration", "format", "quality", "aspect", "fixed", "monitor", "region", "delay", "output", "dir", "filename", "accent", "color", "fill-color", "window-frame", "window-theme", "window-bar", "size", "corner-radius", "rounded", "border-radius", "frame-radius", "opacity", "tool", "arrow-heads", "zoom", "dim", "enter", "windows", "font", "title", "place", "save-to", "backdrop", "padding", "photo", "frame-size", "convert", "export", "frame", "scale", "clip-file", "note", "into"].contains(&name)
+    ["show", "at", "clip", "fps", "record-format", "duration", "format", "quality", "aspect", "fixed", "monitor", "region", "delay", "output", "dir", "filename", "accent", "color", "fill-color", "window-frame", "window-theme", "window-bar", "size", "corner-radius", "rounded", "border-radius", "frame-radius", "opacity", "tool", "arrow-heads", "zoom", "dim", "ui-scale", "enter", "windows", "font", "title", "place", "save-to", "backdrop", "padding", "photo", "frame-size", "convert", "export", "frame", "scale", "clip-file", "note", "into"].contains(&name)
 }
 
 /// Sets one option, named the way the config file spells it. A flag
@@ -715,6 +722,13 @@ fn apply(options: &mut Options, name: &str, value: &mut dyn FnMut() -> Result<St
         "corner-radius" => options.settings.radius = number(value()?, "corner radius")? as f32,
         "rounded" | "border-radius" => options.settings.corners = number(value()?, "rounding")? as f32,
         "dim" => options.settings.dim = (number(value()?, "dim")? as u32).min(100),
+        "ui-scale" => {
+            let text = value()?;
+            options.ui_scale = match text.as_str() {
+                "auto" => None,
+                _ => Some(text.trim_end_matches(['x', 'X']).parse::<f32>().ok().filter(|scale| (0.75..=4.0).contains(scale)).ok_or(format!("invalid ui-scale '{text}', expected 0.75 to 4, or auto"))?),
+            };
+        }
         "magnifier" => options.settings.magnifier = true,
         "no-magnifier" => options.settings.magnifier = false,
         "remember" => options.remember = true,
