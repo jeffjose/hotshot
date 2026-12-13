@@ -514,6 +514,7 @@ impl Studio {
                 let filled = shape.filled && !shape.placeholder();
                 if filled {
                     let fill = hex(shape.fill);
+                    let opacity = opacity * shape.fill_opacity as f32 / 256.0;
                     let body = match (forms, shape.tool) {
                         (true, _) => shape.form_paths().0.iter().map(|path| format!("  <path d=\"{}\" fill=\"{fill}\" opacity=\"{opacity:.2}\"/>\n", path_of(path, true))).collect::<String>(),
                         (false, Tool::Ellipse) => format!("  <ellipse cx=\"{:.1}\" cy=\"{:.1}\" rx=\"{:.1}\" ry=\"{:.1}\" fill=\"{fill}\" opacity=\"{opacity:.2}\"/>\n", x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0),

@@ -898,7 +898,7 @@ fn middle_out(text: &mut Text, words: &str, px: u32, wide: i32) -> String {
 }
 
 /// A folder opened in the file manager.
-fn show_folder(dir: &Path) {
+pub(crate) fn show_folder(dir: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 

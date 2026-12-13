@@ -294,6 +294,9 @@ enum Button {
     Copy,
     /// The library: labels, notes and emoji to put on the picture.
     Badges,
+    /// What a box or an oval is made of, one of `LOOKS`: its outline,
+    /// its fill, or both.
+    Look(u8),
     /// What the picture is set on, and how.
     Frame,
     /// Whether the mouse pointer is in the picture.
@@ -309,6 +312,12 @@ enum Button {
     /// The library opened on its emoji, which E opens it on. It has no
     /// button of its own.
     Emoji,
+    /// The tools that share a button, one of `FAMILIES`: where it is on
+    /// the bar there is the one of them last in hand, and this is what
+    /// its list is open from.
+    Family(usize),
+    /// The three dots, for what is done less often: `MORE`.
+    More,
 }
 
 /// What a label says when it is put on the picture, to be typed over
@@ -434,8 +443,10 @@ enum Cell {
     Shade(usize),
     /// One of the folders Save can save to.
     Place(usize),
-    /// Another folder…: one typed in, which Save then saves to.
+    /// New folder…: one typed in, which is saved to there and then; and
+    /// the Save beside it that does so.
     Folder,
+    Into,
     /// A kind of file Save can write, by where it is in `Format::ALL`;
     /// and Fine-tune…, which tries them in a window of its own.
     Format(usize),
@@ -443,32 +454,48 @@ enum Cell {
     /// One of the windows the picture can be in, by where it is in
     /// `chrome::CHOICES`.
     Window(usize),
+    /// One of the tools that share a button; and what is behind the three
+    /// dots, which does what its button would.
+    Tool(Tool),
+    Act(Button),
 }
 
-/// The bar of tools, in the groups it is divided into. How what is drawn
-/// looks is not on it: that is on the bar over what is picked out, or
-/// over this one while a tool is in hand.
+/// The bar of tools, in the groups it is divided into: a way out, what
+/// is drawn with, what was done, how the picture is set, and what is done
+/// with it. How what is drawn looks is not on it: that is on the bar over
+/// what is picked out, or over this one while a tool is in hand.
 const GROUPS: [&[Button]; 5] = [
+    &[Button::Cancel],
     &[
         Button::Tool(Tool::Select),
-        Button::Tool(Tool::Arrow),
-        Button::Tool(Tool::Line),
-        Button::Tool(Tool::Rect),
-        Button::Tool(Tool::Ellipse),
-        Button::Tool(Tool::Pen),
-        Button::Tool(Tool::Marker),
+        Button::Family(0),
+        Button::Family(1),
+        Button::Family(2),
         Button::Tool(Tool::Text),
         Button::Tool(Tool::Counter),
-        Button::Tool(Tool::Blur),
-        Button::Tool(Tool::Spotlight),
-        Button::Tool(Tool::Zoom),
+        Button::Family(3),
         Button::Badges,
     ],
     &[Button::Undo, Button::Redo],
-    &[Button::Frame, Button::Pointer],
-    &[Button::Cancel, Button::Record, Button::Pin, Button::Save, Button::Places, Button::Copy],
-    &[Button::Design],
+    &[Button::Frame, Button::More],
+    &[Button::Save, Button::Places, Button::Copy],
 ];
+
+/// The tools that share a button of the bar, which is whichever of them
+/// was last in hand, and lists the rest when it is clicked.
+const FAMILIES: [&[Tool]; 4] = [&[Tool::Arrow, Tool::Line], &[Tool::Rect, Tool::Ellipse], &[Tool::Pen, Tool::Marker], &[Tool::Blur, Tool::Spotlight, Tool::Zoom]];
+
+/// Which of those a tool is in, if it shares a button.
+fn family_of(tool: Tool) -> Option<usize> {
+    FAMILIES.iter().position(|family| family.contains(&tool))
+}
+
+/// What a box or an oval can be made of: each what it is called, and
+/// whether it has a fill and a border.
+const LOOKS: [(&str, bool, bool); 3] = [("Outline", false, true), ("Filled", true, false), ("Both", true, true)];
+
+/// What is behind the bar's three dots.
+const MORE: [Button; 4] = [Button::Record, Button::Pin, Button::Design, Button::Pointer];
 
 /// The bar as it is when an area is being chosen to be recorded: there
 /// is nothing to draw, and one thing to do.
@@ -538,6 +565,18 @@ pub(crate) fn complete_folder(typed: &str) -> String {
 }
 
 impl Button {
+    /// The word beside its icon on the bar, for those that have one: what
+    /// most pictures end with, and what is hard to tell from an icon.
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Button::Frame => Some("Backdrop"),
+            Button::Save => Some("Save"),
+            Button::Copy => Some("Copy"),
+            Button::Look(look) => Some(LOOKS[usize::from(look)].0),
+            _ => None,
+        }
+    }
+
     /// What it is called, and the key that does the same.
     fn says(self) -> (&'static str, &'static str) {
         match self {
@@ -586,6 +625,11 @@ impl Button {
             Button::Places => ("Where Save saves to", ""),
             Button::Copy => ("Copy", "Ctrl+C"),
             Button::Design => ("Open in the design editor", "Ctrl+E"),
+            Button::Look(0) => ("A border and no fill", "F"),
+            Button::Look(1) => ("A fill and no border", "F"),
+            Button::Look(_) => ("A fill and a border", "F"),
+            Button::Family(_) => ("Tools", ""),
+            Button::More => ("More", ""),
         }
     }
 
@@ -623,7 +667,8 @@ impl Button {
             Button::Design => icons::HASH,
             // Drawn as what they stand for: a color, a width, a font,
             // a letter set the way it says, a box or a ring.
-            Button::Color | Button::Border | Button::Fill | Button::Width | Button::Face | Button::Style(_) | Button::Lens | Button::Path | Button::Start | Button::End | Button::Stroke => "",
+            // And the three dots, drawn as dots.
+            Button::Color | Button::Border | Button::Fill | Button::Width | Button::Face | Button::Style(_) | Button::Lens | Button::Path | Button::Start | Button::End | Button::Stroke | Button::Look(_) | Button::Family(_) | Button::More => "",
         }
     }
 }
@@ -805,6 +850,9 @@ pub struct Editor {
     selection: Option<Rect>,
     drag: Drag,
     tool: Tool,
+    /// Of each of the `FAMILIES`, the tool last in hand, which is the one
+    /// on the bar.
+    family: [Tool; FAMILIES.len()],
     color: u32,
     size: usize,
     /// Whether the next box or oval has a fill, and in what; and whether
@@ -893,8 +941,10 @@ pub struct Editor {
     /// The frame as it shows round the selection: what it was made
     /// from, how wide it is, and its pixels, each with how opaque.
     surround: Option<(String, i32, Vec<u32>)>,
-    /// How opaque what is drawn is, out of 256; and how text is set.
+    /// How opaque what is drawn is, out of 256; how opaque the fill of it
+    /// is besides; and how text is set.
     opacity: u32,
+    fill_opacity: u32,
     style: u8,
     /// Whether the next zoom is square, where it is usually round.
     square: bool,
@@ -916,7 +966,7 @@ pub struct Editor {
     /// What has been typed to look for emoji by, and how many rows
     /// down them the box is.
     query: String,
-    /// A folder being typed into Another folder…, and whether what was
+    /// A folder being typed into New folder…, and whether what was
     /// last taken of it was no folder.
     folder_typed: Option<String>,
     folder_wrong: bool,
@@ -938,7 +988,7 @@ pub struct Editor {
     dirty: bool,
 }
 
-fn ui_px(monitor_height: i32) -> u32 {
+pub(crate) fn ui_px(monitor_height: i32) -> u32 {
     (monitor_height.max(0) as u32 / 90).clamp(13, 30)
 }
 
@@ -970,12 +1020,13 @@ fn lines(tool: Tool) -> bool {
 
 /// What the bar over what is picked out has for how a kind of shape
 /// looks; or, for shapes of more than one kind, what they all have.
-/// `border` says whether a box or an oval has one, which only then has a
-/// width; `styled`, whether there is the one text to set the ways of.
-fn looks(kind: Option<Tool>, border: bool, styled: bool) -> Vec<Button> {
+/// `fill` and `border` say whether a box or an oval has each, which only
+/// then has a color, and a border a width; `styled`, whether there is the
+/// one text to set the ways of.
+fn looks(kind: Option<Tool>, fill: bool, border: bool, styled: bool) -> Vec<Button> {
     let styles = STYLES.iter().map(|&(style, _)| Button::Style(style)).filter(|_| styled);
     match kind {
-        Some(Tool::Rect | Tool::Ellipse) => [Button::Fill, Button::Border].into_iter().chain(border.then_some(Button::Width)).chain([Button::Sketch]).collect(),
+        Some(Tool::Rect | Tool::Ellipse) => (0..LOOKS.len() as u8).map(Button::Look).chain(fill.then_some(Button::Fill)).chain(border.then_some(Button::Border)).chain(border.then_some(Button::Width)).chain([Button::Sketch]).collect(),
         Some(Tool::Arrow | Tool::Line) => vec![Button::Color, Button::Width, Button::Path, Button::Start, Button::End, Button::Stroke, Button::Sketch],
         Some(Tool::Text) => [Button::Color, Button::Width, Button::Face].into_iter().chain(styles).collect(),
         Some(Tool::Badge) => vec![Button::Color, Button::Face],
@@ -1189,6 +1240,7 @@ impl Editor {
                 .unwrap_or_default(),
             surround: None,
             opacity,
+            fill_opacity: 256,
             style: 0,
             square,
             moving: Vec::new(),
@@ -1209,6 +1261,7 @@ impl Editor {
             selection: None,
             drag: Drag::None,
             tool,
+            family: FAMILIES.map(|family| if family.contains(&tool) { tool } else { family[0] }),
             shapes: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1330,8 +1383,17 @@ impl Editor {
         let margin = px as i32 / 3;
         let gap = px as i32 * 2 / 3;
         let groups: &[&[Button]] = if self.settings.recording { &RECORDING } else { &GROUPS };
-        let count: i32 = groups.iter().map(|group| group.len() as i32).sum();
-        let width = 2 * margin + count * side + (groups.len() as i32 - 1) * gap;
+        let tray = self.tray_contents();
+        // As wide as they are high, but for those with a word beside their
+        // icon, and the arrow beside Save, which goes with it.
+        let mut wide = |button: Button| match button.label() {
+            Some(label) => side + self.text.width(label, px) + pad,
+            None if button == Button::Places => side * 2 / 3,
+            None => side,
+        };
+        let tray: Vec<(Option<Button>, i32)> = tray.into_iter().map(|slot| (slot, slot.map_or(gap, &mut wide))).collect();
+        let groups: Vec<Vec<(Button, i32)>> = groups.iter().map(|group| group.iter().map(|&button| (button, wide(button))).collect()).collect();
+        let width = 2 * margin + groups.iter().flatten().map(|(_, wide)| wide).sum::<i32>() + (groups.len() as i32 - 1) * gap;
         let height = side + 2 * margin;
         // Clear of the frame the picture is set in, when it is in one.
         let room = self.frame_room().1;
@@ -1355,9 +1417,13 @@ impl Editor {
                     layout.dividers.push(x + gap / 2);
                     x += gap;
                 }
-                for &button in group.iter() {
-                    layout.buttons.push((Rect::new(x, bar.y + margin, side, side), button));
-                    x += side;
+                for &(button, wide) in group {
+                    let button = match button {
+                        Button::Family(family) => Button::Tool(self.family[family]),
+                        button => button,
+                    };
+                    layout.buttons.push((Rect::new(x, bar.y + margin, wide, side), button));
+                    x += wide;
                 }
             }
         }
@@ -1369,11 +1435,8 @@ impl Editor {
         // it, where that is up over the selection. Not while anything is
         // being drawn, moved or reshaped, which it would be in the way of.
         let busy = matches!(self.drag, Drag::Draw { .. } | Drag::Shape { moved: true, .. } | Drag::Scale { .. } | Drag::Turn { .. } | Drag::End { moved: true, .. } | Drag::Round { .. } | Drag::Marquee { .. });
-        let tray = self.tray_contents();
         if !tray.is_empty() && !hidden && !busy {
-            let count = tray.iter().flatten().count() as i32;
-            let parts = tray.len() as i32 - count;
-            let (wide, high) = (2 * margin + count * side + parts * gap, side + 2 * margin);
+            let (wide, high) = (2 * margin + tray.iter().map(|(_, wide)| wide).sum::<i32>(), side + 2 * margin);
             let (place, above) = match self.tray_around() {
                 Some(around) => {
                     let out = px as i32;
@@ -1391,17 +1454,12 @@ impl Editor {
             };
             let place = place.kept_within(monitor.inflate(-pad));
             let mut x = place.x + margin;
-            for slot in tray {
+            for (slot, wide) in tray {
                 match slot {
-                    Some(button) => {
-                        layout.tray_buttons.push((Rect::new(x, place.y + margin, side, side), button));
-                        x += side;
-                    }
-                    None => {
-                        layout.tray_dividers.push(x + gap / 2);
-                        x += gap;
-                    }
+                    Some(button) => layout.tray_buttons.push((Rect::new(x, place.y + margin, wide, side), button)),
+                    None => layout.tray_dividers.push(x + gap / 2),
                 }
+                x += wide;
             }
             (layout.tray, layout.tray_above) = (Some(place), above);
         }
@@ -1630,8 +1688,10 @@ impl Editor {
                 Button::Places => {
                     let widest = self.settings.places.iter().map(|place| self.text.width(place, px)).max().unwrap_or(0);
                     let kinds = crate::output::Format::ALL.iter().map(|format| self.text.width(format.title(), px) + self.text.width(&self.size_words(*format), px * 7 / 8) + 3 * pad).max().unwrap_or(0);
-                    // Wide enough for a folder to be typed in, too.
-                    let across = (widest + side + 2 * pad).max(kinds + side).max(self.text.width("~/Pictures/hotshot/somewhere", px) + 2 * pad);
+                    // Wide enough for a folder to be typed in, too, with
+                    // Save beside it, and for the key by the one ticked.
+                    let into = self.text.width("Save", px) + 2 * pad;
+                    let across = (widest + side + self.text.width("Ctrl+S", px) + 3 * pad).max(kinds + side).max(self.text.width("~/Pictures/hotshot/somewhere", px) + 2 * pad + into);
                     let line = Text::line_height(px) + pad / 2;
                     let mut down = 0;
                     layout.captions.push(((pad / 2, down + pad / 4), "SAVE TO"));
@@ -1640,7 +1700,10 @@ impl Editor {
                         cells.push((Rect::new(0, down, across, side), Cell::Place(index)));
                         down += side;
                     }
-                    cells.push((Rect::new(0, down, across, side), Cell::Folder));
+                    match self.folder_typed.is_some() {
+                        true => cells.extend([(Rect::new(0, down, across - into, side), Cell::Folder), (Rect::new(across - into, down, into, side), Cell::Into)]),
+                        false => cells.push((Rect::new(0, down, across, side), Cell::Folder)),
+                    }
                     down += side;
                     layout.captions.push(((pad / 2, down + pad / 4), "SAVE AS"));
                     down += line;
@@ -1651,6 +1714,25 @@ impl Editor {
                     cells.push((Rect::new(0, down, across, side), Cell::Tune));
                     (across, down + side)
                 }
+                // The tools that share a button, or what is behind the
+                // three dots: one to a row, its icon, what it is called,
+                // and its key.
+                Button::Family(_) | Button::More => {
+                    let rows: Vec<Cell> = match from {
+                        Button::Family(family) => FAMILIES[family].iter().map(|&tool| Cell::Tool(tool)).collect(),
+                        _ => MORE.iter().map(|&button| Cell::Act(button)).collect(),
+                    };
+                    let says = |cell: &Cell| match *cell {
+                        Cell::Tool(tool) => Button::Tool(tool).says(),
+                        Cell::Act(button) => button.says(),
+                        _ => ("", ""),
+                    };
+                    let across = side + 3 * pad + rows.iter().map(says).map(|(name, key)| self.text.width(name, px) + self.text.width(key, px)).max().unwrap_or(0);
+                    for (index, cell) in rows.iter().enumerate() {
+                        cells.push((Rect::new(0, index as i32 * side, across, side), *cell));
+                    }
+                    (across, rows.len() as i32 * side)
+                }
                 // Nothing else has a box of its own.
                 _ => (0, 0),
             };
@@ -1659,6 +1741,8 @@ impl Editor {
             let at = match layout.tray_buttons.iter().find(|(_, button)| *button == from) {
                 Some(&(button, _)) => hung(button, layout.tray.unwrap_or(bar), layout.tray_above, (width, height), monitor, pad),
                 None => {
+                    // A list of tools, from the one of them on the bar.
+                    let from = if let Button::Family(family) = from { Button::Tool(self.family[family]) } else { from };
                     let button = layout.buttons.iter().find(|(_, button)| *button == from).map_or(bar, |(rect, _)| *rect);
                     hung(button, bar, false, (width, height), monitor, pad)
                 }
@@ -2520,20 +2604,18 @@ impl Editor {
             self.set_color(self.shot.pixels[(at.1 * self.shot.width + at.0) as usize] & 0xFFFFFF);
             return Outcome::Continue;
         }
+        // A list of tools is open with one of them in hand already: a press
+        // anywhere off it draws, with no click first to put it away.
+        if matches!(self.flyout, Some(Button::Family(_))) && !matches!(target, Target::Cell(_) | Target::Panel | Target::Button(_)) {
+            self.flyout = None;
+        }
         match target {
             Target::Swatch(color) => {
                 self.set_color(color);
                 self.popup = None;
             }
             // How opaque: for what is picked out, and what is drawn after.
-            Target::Opacity(opacity) => {
-                self.opacity = opacity;
-                let chosen = self.chosen();
-                if !chosen.is_empty() {
-                    self.checkpoint();
-                    chosen.iter().for_each(|&index| self.shapes[index].opacity = opacity);
-                }
-            }
+            Target::Opacity(opacity) => self.set_opacity(opacity),
             // The colors for the border of a box, or its fill: the square
             // and the strip start at the one it has.
             Target::Paint(paint) => {
@@ -2554,6 +2636,21 @@ impl Editor {
             }
             Target::Panel => {}
             Target::Cell(Cell::Tune) => return self.finish(Finish { tune: true, ..Finish::NONE }),
+            // What its button would do. The pointer goes in and out of the
+            // picture with the list left open, to be seen doing it.
+            Target::Cell(Cell::Act(button)) => {
+                if button != Button::Pointer {
+                    self.flyout = None;
+                }
+                return self.activate(button);
+            }
+            // A folder picked is where to save, and is saved to: there is
+            // nothing else it could have been picked for.
+            Target::Cell(Cell::Place(place)) => {
+                (self.place, self.folder_typed) = (place, None);
+                return self.save();
+            }
+            Target::Cell(Cell::Into) => return self.save(),
             Target::Cell(cell) => self.choose(cell),
             Target::Button(button) => self.drag = Drag::Button(button),
             // A click anywhere else puts the box of colors away, and
@@ -2707,7 +2804,7 @@ impl Editor {
                 let mut shape = Shape::new(tool, self.color, self.stroke(), point);
                 shape.filled = if tool == Tool::Zoom { self.square } else { self.filled };
                 if paintable(tool) {
-                    (shape.fill, shape.border) = (self.fill, self.bordered);
+                    (shape.fill, shape.border, shape.fill_opacity) = (self.fill, self.bordered, self.fill_opacity);
                 }
                 shape.opacity = self.opacity;
                 shape.radius = self.settings.radius * self.scale();
@@ -2862,7 +2959,7 @@ impl Editor {
             }
             return Outcome::Continue;
         }
-        // A folder being typed into Another folder…: Tab finishes the
+        // A folder being typed into New folder…: Tab finishes the
         // name, Enter takes it and saves there at once, Esc leaves it.
         if self.flyout == Some(Button::Places) && self.folder_typed.is_some() && !mods.ctrl {
             let typed = self.folder_typed.get_or_insert_with(String::new);
@@ -2870,17 +2967,11 @@ impl Editor {
                 Key::Char(letter) => typed.push(letter),
                 Key::Backspace => _ = typed.pop(),
                 Key::Tab => *typed = complete_folder(typed),
-                Key::Enter => {
-                    if self.take_folder() {
-                        return self.finish(Finish { save: true, ..Finish::NONE });
-                    }
-                }
+                Key::Enter => return self.save(),
                 Key::Escape => self.folder_typed = None,
                 _ => {}
             }
-            if !matches!(key, Key::Enter) {
-                self.folder_wrong = false;
-            }
+            self.folder_wrong = false;
             return Outcome::Continue;
         }
         // With the colors open, # or a click on the hex begins a color
@@ -3005,7 +3096,7 @@ impl Editor {
                 None => self.select(self.monitor_at(self.pointer)),
             },
             (Key::Char('c'), true) => return self.finish(Finish { copy: true, ..Finish::NONE }),
-            (Key::Char('s'), true) => return self.finish(Finish { save: true, ..Finish::NONE }),
+            (Key::Char('s'), true) => return self.save(),
             (Key::Char('p'), true) => return self.finish(Finish { pin: true, ..Finish::NONE }),
             (Key::Char('r'), true) => return self.finish(Finish { record: true, ..Finish::NONE }),
             (Key::Char('e'), true) => return self.finish(Finish { canvas: true, ..Finish::NONE }),
@@ -3044,7 +3135,7 @@ impl Editor {
                 'b' => self.set_tool(Tool::Blur),
                 's' => self.set_tool(Tool::Spotlight),
                 'c' => drop(self.activate(Button::Color)),
-                'f' => self.toggle_fill(),
+                'f' => self.next_look(),
                 'g' => drop(self.activate(Button::Face)),
                 'z' => self.set_tool(Tool::Zoom),
                 'j' => drop(self.activate(Button::Badges)),
@@ -3129,7 +3220,20 @@ impl Editor {
     fn activate(&mut self, button: Button) -> Outcome {
         self.dirty = true;
         match button {
-            Button::Tool(tool) => self.set_tool(tool),
+            // One that shares its button is in hand at once, with the list
+            // of the others open to change it; again, and the list goes.
+            Button::Tool(tool) => {
+                let list = family_of(tool).map(Button::Family);
+                let open = self.flyout == list;
+                self.set_tool(tool);
+                self.flyout = if open { None } else { list };
+            }
+            Button::More => {
+                self.commit_text();
+                (self.popup, self.flyout) = (None, if self.flyout == Some(button) { None } else { Some(button) });
+            }
+            // On the bar as the tool it is, never as itself.
+            Button::Family(_) => {}
             // The colors, for a line or a border, or for a fill: opened
             // at the color there is now; and the same button again, or
             // the button of the one they are open for, puts them away.
@@ -3192,7 +3296,8 @@ impl Editor {
             Button::Undo => self.undo(),
             Button::Redo => self.redo(),
             Button::Cancel => return Outcome::Cancel,
-            Button::Save => return self.finish(Finish { save: true, ..Finish::NONE }),
+            Button::Save => return self.save(),
+            Button::Look(look) => self.set_look(look),
             Button::Copy => return self.finish(Finish { copy: true, ..Finish::NONE }),
             Button::Design => return self.finish(Finish { canvas: true, ..Finish::NONE }),
         }
@@ -3209,9 +3314,27 @@ impl Editor {
         }
     }
 
+    /// Saved, where Save saves to; or to the folder being typed, if one
+    /// is, whichever way it was asked for: what is on the screen to be
+    /// read is where the picture goes. Not at all where that is no folder,
+    /// which is then red, to be typed over.
+    fn save(&mut self) -> Outcome {
+        if self.flyout == Some(Button::Places) && self.folder_typed.is_some() && !self.take_folder() {
+            return Outcome::Continue;
+        }
+        self.finish(Finish { save: true, ..Finish::NONE })
+    }
+
     fn set_tool(&mut self, tool: Tool) {
         self.commit_text();
         (self.tool, self.pipette, self.popup) = (tool, false, None);
+        // The one on the bar from now on, of those that share its button.
+        if let Some(family) = family_of(tool) {
+            self.family[family] = tool;
+        }
+        if matches!(self.flyout, Some(Button::Family(_) | Button::More)) {
+            self.flyout = None;
+        }
         if tool != Tool::Select {
             self.selected.clear();
         }
@@ -3295,6 +3418,12 @@ impl Editor {
         match fill {
             true => (self.fill, self.filled) = (color, true),
             false => {
+                // A fill there is not yet, and that was never given a
+                // color of its own, is the color of the border when it
+                // comes: it goes where that goes.
+                if !self.filled && self.fill == self.color {
+                    self.fill = color;
+                }
                 self.color = color;
                 self.bordered |= self.paints_apart();
             }
@@ -3308,6 +3437,9 @@ impl Editor {
             // A box or an oval with only a fill, given a color among
             // shapes of other kinds, is filled with it, as it always was.
             let fills = paintable(shape.tool) && (fill || (!apart && !shape.border));
+            if !fills && paintable(shape.tool) && !shape.filled && shape.fill == shape.color {
+                shape.fill = color;
+            }
             match fills {
                 true => (shape.fill, shape.filled) = (color, true),
                 false if paintable(shape.tool) => (shape.color, shape.border) = (color, true),
@@ -3344,30 +3476,41 @@ impl Editor {
         self.dirty = true;
     }
 
-    /// F: a fill for the boxes and ovals picked out, or none, and for
-    /// those drawn after; in the fill color there was. A zoom picked out
-    /// is made square, or round again, which is what there is to fill or
-    /// not about a zoom.
-    fn toggle_fill(&mut self) {
-        if self.chosen().iter().any(|&index| self.shapes[index].tool == Tool::Zoom) {
-            return self.toggle_lens();
+    /// Which of the `LOOKS` what is shown has, or the next box or oval.
+    fn shown_look(&self) -> u8 {
+        let has = (self.shown_fill().is_some(), self.shown_border().is_some());
+        LOOKS.iter().position(|&(_, fill, border)| (fill, border) == has).unwrap_or(0) as u8
+    }
+
+    /// The boxes and ovals picked out made of an outline, a fill or both,
+    /// and those drawn after: each in the colors it had, there or not.
+    fn set_look(&mut self, look: u8) {
+        let (_, fill, border) = LOOKS[usize::from(look)];
+        self.restyle(paintable, |shape| (shape.filled, shape.border) = (fill, border));
+        (self.filled, self.bordered) = (fill, border);
+        // The colors were for what may no longer be there.
+        (self.popup, self.dirty) = (None, true);
+    }
+
+    /// F: from each of those to the next, and round again. A zoom picked
+    /// out is made square, or round again, which is what there is to fill
+    /// or not about a zoom.
+    fn next_look(&mut self) {
+        match self.chosen().iter().any(|&index| self.shapes[index].tool == Tool::Zoom) {
+            true => self.toggle_lens(),
+            false => self.set_look((self.shown_look() + 1) % LOOKS.len() as u8),
         }
-        let filled = self.shown_fill().is_none();
-        let chosen: Vec<usize> = self.chosen().into_iter().filter(|&index| paintable(self.shapes[index].tool)).collect();
-        if !chosen.is_empty() {
-            self.checkpoint();
+    }
+
+    /// How opaque what the colors are for is: the fill of a box or an
+    /// oval apart from the rest of it, or all of what is picked out.
+    fn set_opacity(&mut self, opacity: u32) {
+        let fill = self.paint == Paint::Fill && self.paints_apart();
+        self.restyle(|_| true, |shape| if fill { shape.fill_opacity = opacity } else { shape.opacity = opacity });
+        match fill {
+            true => self.fill_opacity = opacity,
+            false => self.opacity = opacity,
         }
-        let fill = self.fill;
-        for index in chosen {
-            let shape = &mut self.shapes[index];
-            match filled {
-                true => (shape.filled, shape.fill) = (true, fill),
-                false => (shape.filled, shape.border) = (false, true),
-            }
-            shape.touch();
-        }
-        self.filled = filled;
-        self.bordered |= !filled;
         self.dirty = true;
     }
 
@@ -3677,7 +3820,11 @@ impl Editor {
         let kinds: Vec<Tool> = kinds.into_iter().map(|tool| if tool == Tool::Ellipse { Tool::Rect } else { tool }).collect();
         let kind = kinds.iter().all(|&tool| tool == kinds[0]).then_some(kinds[0]);
         let styled = self.styled().is_some() || (editing.is_none() && chosen.is_empty());
-        let mut tray: Vec<Option<Button>> = looks(kind, self.shown_border().is_some(), styled).into_iter().map(Some).collect();
+        let mut tray: Vec<Option<Button>> = looks(kind, self.shown_fill().is_some(), self.shown_border().is_some(), styled).into_iter().map(Some).collect();
+        // What a box is made of, apart from how each of that looks.
+        if let Some(at) = tray.iter().position(|slot| *slot == Some(Button::Look(LOOKS.len() as u8 - 1))) {
+            tray.insert(at + 1, None);
+        }
         if editing.is_none() && !chosen.is_empty() {
             if !tray.is_empty() {
                 tray.push(None);
@@ -3786,8 +3933,9 @@ impl Editor {
                 let read = self.settings.photo.as_ref().and_then(|file| std::fs::read(file).ok()).and_then(|bytes| frame::open(&bytes));
                 self.photo_arrived(read);
             }
-            Cell::Place(place) => (self.place, self.flyout, self.folder_typed) = (place, None, None),
-            // Another folder…: a line to type one in, begun at the last
+            // Saved to as they are pressed, and never come here.
+            Cell::Place(_) | Cell::Into => {}
+            // New folder…: a line to type one in, begun at the last
             // one typed, or at /tmp.
             Cell::Folder => {
                 if self.folder_typed.is_none() {
@@ -3796,7 +3944,8 @@ impl Editor {
                     self.folder_wrong = false;
                 }
             }
-            Cell::Format(index) => (self.format, self.flyout) = (crate::output::Format::ALL[index.min(6)], None),
+            // The list left open, to pick where to next.
+            Cell::Format(index) => self.format = crate::output::Format::ALL[index.min(6)],
             Cell::Tune => {}
             Cell::Width(size) => {
                 self.set_size(size);
@@ -3815,7 +3964,8 @@ impl Editor {
                 }
             }
             Cell::Shelf(shelf) => (self.shelf, self.scroll) = (shelf, 0),
-            Cell::Badge(_) | Cell::Emoji(_) => {}
+            Cell::Tool(tool) => self.set_tool(tool),
+            Cell::Act(_) | Cell::Badge(_) | Cell::Emoji(_) => {}
         }
         if !matches!(cell, Cell::Badge(_) | Cell::Emoji(_)) {
             return;
@@ -3942,7 +4092,7 @@ impl Editor {
         &self.settings.folders
     }
 
-    /// The folder typed into Another folder… taken: made if the folder it
+    /// The folder typed into New folder… taken: made if the folder it
     /// is in is there, then what Save saves to, among the others from now
     /// on; or red where it is no folder. Whether it was taken.
     fn take_folder(&mut self) -> bool {
@@ -4541,6 +4691,25 @@ impl Editor {
                         }
                         style => draw_window_cell(&mut canvas, inner.inflate(-(px as i32 / 6).max(1)), style, (pad / 3).max(2)),
                     },
+                    // A tool, or what is behind the three dots: its icon,
+                    // its name and its key. A tick for the pointer when it
+                    // is in the picture; and faint where there is none.
+                    Cell::Tool(_) | Cell::Act(_) => {
+                        let button = match cell {
+                            Cell::Tool(tool) => Button::Tool(tool),
+                            Cell::Act(button) => button,
+                            _ => continue,
+                        };
+                        let line = cy - Text::line_height(px) / 2;
+                        let pointer = button == Button::Pointer;
+                        let ink = if pointer && self.arrow.is_none() { MENU_EDGE_COLOR } else { TEXT_COLOR };
+                        let icon = if pointer && self.arrow_shows && self.arrow.is_some() { icons::CHECK } else { button.icon() };
+                        let (name, key) = button.says();
+                        self.text.draw_centered(&mut canvas, rect.x + rect.h / 2, cy, px * 5 / 4, ink, icon);
+                        self.text.draw(&mut canvas, rect.x + rect.h, line, px, ink, name);
+                        let wide = self.text.width(key, px);
+                        self.text.draw(&mut canvas, rect.right() - pad - wide, line, px, if ink == TEXT_COLOR { DIM_TEXT_COLOR } else { ink }, key);
+                    }
                     Cell::Dice => self.text.draw_centered(&mut canvas, cx, cy, px * 5 / 4, TEXT_COLOR, icons::DICE),
                     Cell::Own => self.text.draw_centered(&mut canvas, cx, cy, px * 5 / 4, TEXT_COLOR, icons::FRAME),
                     // A square with its shadow under it.
@@ -4554,13 +4723,13 @@ impl Editor {
                         let ink = if self.frame.shadow == Shadow::of_preset(which) { TEXT_COLOR } else { DIM_TEXT_COLOR };
                         self.text.draw_centered(&mut canvas, cx, cy, px * 7 / 8, ink, frame::SHADOWS[which].0);
                     }
-                    // Another folder…: what to click, or the line it is
+                    // New folder…: what to click, or the line it is
                     // being typed in, with a caret, red where what was
                     // taken of it is no folder.
                     Cell::Folder => {
                         let line = cy - Text::line_height(px) / 2;
                         match self.folder_typed.clone() {
-                            None => self.text.draw(&mut canvas, rect.x + rect.h, line, px, DIM_TEXT_COLOR, "Another folder\u{2026}"),
+                            None => self.text.draw(&mut canvas, rect.x + rect.h, line, px, DIM_TEXT_COLOR, "New folder\u{2026}"),
                             Some(typed) => {
                                 let inner = rect.inflate(-(px as i32 / 6).max(2));
                                 canvas.round_fill(inner.x, inner.y, inner.w, inner.h, pad / 2, 0x111111, 256);
@@ -4583,6 +4752,14 @@ impl Editor {
                         }
                         let name = self.settings.places[place].clone();
                         self.text.draw(&mut canvas, rect.x + rect.h, line, px, TEXT_COLOR, &name);
+                        if place == self.place {
+                            let wide = self.text.width("Ctrl+S", px);
+                            self.text.draw(&mut canvas, rect.right() - pad - wide, line, px, DIM_TEXT_COLOR, "Ctrl+S");
+                        }
+                    }
+                    Cell::Into => {
+                        canvas.round_fill(inner.x, inner.y, inner.w, inner.h, pad / 2, if self.hover == Target::Cell(cell) { 0xFFFFFF } else { TEXT_COLOR }, 256);
+                        self.text.draw_centered(&mut canvas, cx, cy, px, on(TEXT_COLOR), "Save");
                     }
                     // A kind of file: a tick by the one Save writes, and
                     // what the picture comes to in it, tried for real.
@@ -4797,6 +4974,7 @@ impl Editor {
         let shown = self.shown().cloned();
         let color = shown.as_ref().map_or(self.color, |shape| shape.color);
         let (fill, border, size) = (self.shown_fill(), self.shown_border(), self.shown_size());
+        let look = self.shown_look();
         let face = shown.as_ref().map_or(self.face, |shape| shape.face);
         let style = shown.as_ref().filter(|shape| shape.tool == Tool::Text).map_or(self.style, |shape| shape.style);
         let line = self.shown_line();
@@ -4813,7 +4991,7 @@ impl Editor {
                 Button::Pointer => self.arrow_shows && self.arrow.is_some(),
                 Button::Style(one) => style & one != 0,
                 Button::Sketch => sketch,
-                Button::Width | Button::Start | Button::End | Button::Stroke => self.flyout == Some(button),
+                Button::Width | Button::Start | Button::End | Button::Stroke | Button::More => self.flyout == Some(button),
                 _ => false,
             };
             let able = match button {
@@ -4829,6 +5007,14 @@ impl Editor {
             let inner = rect.inflate(-(px as i32 / 8).max(1));
             if on_accent {
                 canvas.round_fill(inner.x, inner.y, inner.w, inner.h, pad / 2, accent, 256);
+            } else if button == Button::Look(look) {
+                // One of three, and one of them always: lit more faintly
+                // than a tool in hand is.
+                canvas.round_fill(inner.x, inner.y, inner.w, inner.h, pad / 2, 0xFFFFFF, 56);
+            } else if button == Button::Copy {
+                // What most pictures end with, and Enter does: light, as
+                // nothing else on the bar is.
+                canvas.round_fill(inner.x, inner.y, inner.w, inner.h, pad / 2, if hovered { 0xFFFFFF } else { TEXT_COLOR }, 256);
             } else if hovered && able {
                 canvas.round_fill(inner.x, inner.y, inner.w, inner.h, pad / 2, 0xFFFFFF, if pressed.is_some() { 56 } else { 30 });
             }
@@ -4844,12 +5030,26 @@ impl Editor {
             }
             let ink = if on_accent {
                 on(accent)
+            } else if button == Button::Copy {
+                on(TEXT_COLOR)
             } else if !able {
                 MENU_EDGE_COLOR
             } else {
                 TEXT_COLOR
             };
-            let (cx, cy) = rect.center();
+            let (mut cx, cy) = rect.center();
+            // A word beside the icon, for those that have one.
+            if let Some(label) = button.label() {
+                cx = rect.x + side / 2;
+                self.text.draw(canvas, rect.x + side - pad / 4, cy - Text::line_height(px) / 2, px, ink, label);
+            }
+            // A mark in the corner of one that others share.
+            if matches!(button, Button::Tool(tool) if family_of(tool).is_some()) {
+                let size = (px as i32 / 3).max(3);
+                for step in 0..size {
+                    canvas.fill(inner.right() - 1 - step, inner.bottom() - size + step, step + 1, 1, if on_accent { ink } else { DIM_TEXT_COLOR });
+                }
+            }
             let radius = side * 3 / 10;
             // None: a line across, of the red that says no.
             let crossed = |canvas: &mut Canvas| {
@@ -4935,6 +5135,19 @@ impl Editor {
                     let reach = side * 3 / 8;
                     sample(canvas, &mut self.text, &kind, (cx - reach, cy), (cx + reach, cy), ink, 2.0);
                 }
+                // An outline, solid, or an outline with something in it.
+                Button::Look(look) => {
+                    let (_, fill, border) = LOOKS[usize::from(look)];
+                    let (wide, high) = (px as i32 * 11 / 10, px as i32 * 9 / 10);
+                    let (x, y) = (cx - wide / 2, cy - high / 2);
+                    if fill {
+                        canvas.round_fill(x, y, wide, high, pad / 2, ink, if border { 130 } else { 256 });
+                    }
+                    if border {
+                        canvas.round_outline(x, y, wide, high, pad / 2, (px as i32 / 7).max(2), ink);
+                    }
+                }
+                Button::More => (-1..=1).for_each(|dot| canvas.disc(cx + dot * (px as i32 * 2 / 5).max(4), cy, (px as i32 / 9).max(1), ink, 256)),
                 // A zoom's lens as it is: square, or round.
                 Button::Lens => self.text.draw_centered(canvas, cx, cy, px * 5 / 4, ink, if square { icons::RECT } else { icons::ELLIPSE }),
                 _ => self.text.draw_centered(canvas, cx, cy, px * 5 / 4, ink, button.icon()),
@@ -4947,6 +5160,9 @@ impl Editor {
             let (name, key) = button.says();
             // The face says which it is, where the rest say what they are.
             let name = if button == Button::Face { FACES[face] } else { name };
+            // And Save says where to, which is not to be seen otherwise.
+            let place = self.settings.places.get(self.place).filter(|_| button == Button::Save).map(|place| format!("Save to {place}"));
+            let name = place.as_deref().unwrap_or(name);
             let line = Text::line_height(px);
             let (name_width, key_width) = (self.text.width(name, px), self.text.width(key, px));
             let width = name_width + key_width + 3 * pad;
@@ -5057,6 +5273,11 @@ impl Editor {
         }
         // How opaque: the color in hand at each step, over a square
         // half light and half dark, to show what comes through.
+        // The one it is at is ringed: the fill's own, where it is a fill.
+        let there = match (self.paint == Paint::Fill && self.paints_apart(), self.shown()) {
+            (true, shown) => shown.map_or(self.fill_opacity, |shape| shape.fill_opacity),
+            (false, shown) => shown.map_or(self.opacity, |shape| shape.opacity),
+        };
         for &(rect, opacity) in &layout.opacities {
             let (cx, cy) = rect.center();
             let radius = side * 3 / 10;
@@ -5067,7 +5288,7 @@ impl Editor {
             canvas.fill(cx - radius, cy - radius, radius, 2 * radius, 0xE0E0E0);
             canvas.fill(cx, cy - radius, radius, 2 * radius, 0x404040);
             canvas.disc(cx, cy, radius, color, opacity);
-            if opacity == self.opacity {
+            if opacity == there {
                 canvas.round_outline(cx - radius - 3, cy - radius - 3, 2 * radius + 6, 2 * radius + 6, pad / 2, 2, TEXT_COLOR);
             }
         }
@@ -5481,6 +5702,32 @@ mod tests {
         editor.folder_typed = Some("/no/such/place/at/all".into());
         assert_eq!(editor.key(Key::Enter, PLAIN), Outcome::Continue, "nothing saved where there is no folder");
         assert!(editor.folder_wrong && editor.folder_typed.is_some() && editor.place() == 1);
+        // One typed is where it goes however it is saved: by Save on the
+        // bar, by Ctrl+S, and by the Save beside it.
+        let saved = Outcome::Finish(Finish { save: true, ..Finish::NONE });
+        for (way, name) in ["bar", "key", "beside"].into_iter().enumerate() {
+            editor.flyout = Some(Button::Places);
+            editor.folder_typed = Some(format!("{}/{name}", root.display()));
+            let outcome = match way {
+                0 => {
+                    let save = button(&mut editor, Button::Save);
+                    click(&mut editor, save, 1000)
+                }
+                1 => editor.key(Key::Char('s'), Mods { ctrl: true, ..PLAIN }),
+                _ => {
+                    let into = cell(&mut editor, Cell::Into);
+                    editor.pointer_moved(into.0, into.1, PLAIN);
+                    editor.pressed(9000)
+                }
+            };
+            assert_eq!(outcome, saved, "{name}");
+            assert_eq!(editor.folders()[editor.place()], root.join(name));
+        }
+        // And one in the list is saved to as it is picked.
+        editor.flyout = Some(Button::Places);
+        let first = cell(&mut editor, Cell::Place(0));
+        editor.pointer_moved(first.0, first.1, PLAIN);
+        assert_eq!((editor.pressed(20_000), editor.place()), (saved, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5502,6 +5749,11 @@ mod tests {
     fn button(editor: &mut Editor, button: Button) -> (i32, i32) {
         let layout = editor.layout();
         layout.buttons.iter().chain(&layout.tray_buttons).find(|(_, other)| *other == button).map(|(rect, _)| rect.center()).expect("the bar is up")
+    }
+
+    /// Where something to be chosen is, in the box that is open.
+    fn cell(editor: &mut Editor, cell: Cell) -> (i32, i32) {
+        editor.layout().cells.iter().find(|(_, other)| *other == cell).map(|(rect, _)| rect.center()).expect("it is in the box")
     }
 
     /// What the bar over what is picked out has, in order.
@@ -6142,7 +6394,9 @@ mod tests {
         let mut editor = editor(1600, 900);
         drag(&mut editor, (100, 100), (899, 699));
         // With no pointer to put in, the button does nothing.
-        let at = button(&mut editor, Button::Pointer);
+        let more = button(&mut editor, Button::More);
+        click(&mut editor, more, 500);
+        let at = cell(&mut editor, Cell::Act(Button::Pointer));
         click(&mut editor, at, 1000);
         assert!(!editor.arrow_shows);
         // A green square for a pointer, half of it past the selection.
@@ -6717,8 +6971,15 @@ mod tests {
         assert_eq!(editor.released(), Outcome::Continue);
         assert_eq!(click(&mut editor, save, 3000), Outcome::Finish(Finish { save: true, ..Finish::NONE }));
         assert_eq!(click(&mut editor, copy, 4000), Outcome::Finish(Finish { copy: true, ..Finish::NONE }));
-        let design = button(&mut editor, Button::Design);
-        assert_eq!(click(&mut editor, design, 4500), Outcome::Finish(Finish { canvas: true, ..Finish::NONE }));
+        // What is done less often is behind the three dots.
+        for (act, how) in [(Button::Design, Finish { canvas: true, ..Finish::NONE }), (Button::Pin, Finish { pin: true, ..Finish::NONE }), (Button::Record, Finish { record: true, ..Finish::NONE })] {
+            let more = button(&mut editor, Button::More);
+            click(&mut editor, more, 4500);
+            let row = cell(&mut editor, Cell::Act(act));
+            editor.pointer_moved(row.0, row.1, PLAIN);
+            assert_eq!(editor.pressed(4600), Outcome::Finish(how));
+            assert_eq!(editor.flyout, None);
+        }
         let cancel = button(&mut editor, Button::Cancel);
         assert_eq!(click(&mut editor, cancel, 5000), Outcome::Cancel);
         assert_eq!(editor.key(Key::Escape, PLAIN), Outcome::Cancel);
@@ -6782,6 +7043,7 @@ mod tests {
         editor.set_color(PALETTE[0].0);
         editor.key(Key::Char('f'), PLAIN);
         stroke(&mut editor, 'r', (136, 24), (146, 30));
+        editor.key(Key::Char('f'), PLAIN);
         editor.key(Key::Char('f'), PLAIN);
         editor.key(Key::Char('3'), PLAIN);
         editor.key(Key::Char('t'), PLAIN);
@@ -7338,10 +7600,16 @@ mod tests {
         drag(&mut editor, (300, 300), (500, 400));
         // Picked out, the bar over it has its fill, its border and its
         // width, and what can be done with it; and is over it.
-        assert_eq!(tray(&mut editor), [Button::Fill, Button::Border, Button::Width, Button::Sketch, Button::Forward, Button::Backward, Button::Duplicate, Button::Delete]);
+        let rest = [Button::Sketch, Button::Forward, Button::Backward, Button::Duplicate, Button::Delete];
+        let looks = [Button::Look(0), Button::Look(1), Button::Look(2)];
+        assert_eq!(tray(&mut editor), [&looks[..], &[Button::Border, Button::Width], &rest].concat());
         let over = editor.layout().tray.expect("the bar over it");
         assert!(over.bottom() < 300);
-        // The fill: the colors for it, and yellow; the border keeps its red.
+        // Given both in a click, there is a fill to color; yellow, and the
+        // border keeps its red.
+        let both = button(&mut editor, Button::Look(2));
+        click(&mut editor, both, 500);
+        assert_eq!(tray(&mut editor), [&looks[..], &[Button::Fill, Button::Border, Button::Width], &rest].concat());
         let fill = button(&mut editor, Button::Fill);
         click(&mut editor, fill, 1000);
         assert_eq!((editor.popup.is_some(), editor.paint, editor.layout().paints.len()), (true, Paint::Fill, 2));
@@ -7368,6 +7636,121 @@ mod tests {
         editor.key(Key::Char('r'), PLAIN);
         drag(&mut editor, (600, 300), (700, 400));
         assert_eq!((editor.shapes[1].border, editor.shapes[1].filled), (true, false));
+    }
+
+    #[test]
+    fn a_box_goes_from_outline_to_filled_and_back_in_a_click_each_keeping_its_colors() {
+        let mut editor = editor(1600, 900);
+        drag(&mut editor, (100, 100), (899, 699));
+        editor.key(Key::Char('r'), PLAIN);
+        drag(&mut editor, (300, 300), (500, 400));
+        // Its border made blue, the fill there is not yet goes with it.
+        editor.paint = Paint::Line;
+        editor.set_color(0x0090FF);
+        let is = |editor: &Editor| (editor.shapes[0].filled, editor.shapes[0].border, editor.shapes[0].fill, editor.shapes[0].color);
+        let mut time = 1000;
+        let mut look = |editor: &mut Editor, which: u8| {
+            let at = button(editor, Button::Look(which));
+            time += 1000;
+            click(editor, at, time);
+        };
+        let undone = editor.undo.len();
+        look(&mut editor, 1);
+        assert_eq!((is(&editor), editor.undo.len()), ((true, false, 0x0090FF, 0x0090FF), undone + 1));
+        // The fill made yellow; and an outline, and back, in the same.
+        editor.paint = Paint::Fill;
+        editor.set_color(0xFFE629);
+        look(&mut editor, 0);
+        assert_eq!(is(&editor), (false, true, 0xFFE629, 0x0090FF));
+        look(&mut editor, 2);
+        assert_eq!(is(&editor), (true, true, 0xFFE629, 0x0090FF));
+        // F goes round the three; and the next is drawn as this one is.
+        for has in [(false, true), (true, false), (true, true)] {
+            editor.key(Key::Char('f'), PLAIN);
+            assert_eq!((editor.shapes[0].filled, editor.shapes[0].border), has);
+        }
+        editor.key(Key::Char('r'), PLAIN);
+        drag(&mut editor, (600, 300), (700, 400));
+        assert_eq!((editor.shapes[1].filled, editor.shapes[1].border, editor.shapes[1].fill), (true, true, 0xFFE629));
+    }
+
+    #[test]
+    fn a_fill_is_seen_through_with_its_border_solid() {
+        let mut editor = editor(1600, 900);
+        drag(&mut editor, (100, 100), (899, 699));
+        editor.key(Key::Char('4'), PLAIN);
+        editor.key(Key::Char('r'), PLAIN);
+        drag(&mut editor, (600, 400), (800, 500));
+        let both = button(&mut editor, Button::Look(2));
+        click(&mut editor, both, 1000);
+        let fill = button(&mut editor, Button::Fill);
+        click(&mut editor, fill, 2000);
+        let quarter = editor.layout().opacities[0].0.center();
+        click(&mut editor, quarter, 3000);
+        assert_eq!((editor.shapes[0].fill_opacity, editor.shapes[0].opacity), (64, 256));
+        let (area, pixels, _) = editor.result().unwrap();
+        let at = |x: i32, y: i32| pixels[((y - area.y) * area.w + x - area.x) as usize] & 0xFF_FFFF;
+        let inside = at(700, 450);
+        assert!(inside != RED && inside != 0x24283B, "{inside:06x}");
+        assert_eq!(at(700, 400), RED);
+        // Written down and read back, it is as seen through.
+        assert_eq!(Shape::read(&editor.shapes[0].write()).unwrap().fill_opacity, 64);
+        // The border's is all of it, as ever; and the next is as this is.
+        editor.paint = Paint::Line;
+        editor.set_opacity(128);
+        assert_eq!((editor.shapes[0].fill_opacity, editor.shapes[0].opacity), (64, 128));
+        editor.key(Key::Char('r'), PLAIN);
+        drag(&mut editor, (300, 300), (400, 400));
+        assert_eq!((editor.shapes[1].fill_opacity, editor.shapes[1].opacity), (64, 128));
+    }
+
+    #[test]
+    fn tools_that_share_a_button_are_listed_from_it_and_the_last_in_hand_is_on_the_bar() {
+        let mut editor = editor(1600, 900);
+        drag(&mut editor, (100, 100), (899, 699));
+        let on_bar = |editor: &mut Editor| editor.layout().buttons.iter().filter_map(|(_, button)| if let Button::Tool(tool) = button { family_of(*tool).and(Some(*tool)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(on_bar(&mut editor), [Tool::Arrow, Tool::Rect, Tool::Pen, Tool::Blur]);
+        // Every tool there is can be had from the bar, one way or another.
+        let blur = button(&mut editor, Button::Tool(Tool::Blur));
+        click(&mut editor, blur, 1000);
+        assert_eq!((editor.tool, editor.flyout), (Tool::Blur, Some(Button::Family(3))));
+        let cells: Vec<Cell> = editor.layout().cells.iter().map(|(_, cell)| *cell).collect();
+        assert_eq!(cells, [Cell::Tool(Tool::Blur), Cell::Tool(Tool::Spotlight), Cell::Tool(Tool::Zoom)]);
+        let zoom = cell(&mut editor, Cell::Tool(Tool::Zoom));
+        click(&mut editor, zoom, 2000);
+        assert_eq!((editor.tool, editor.flyout), (Tool::Zoom, None));
+        assert_eq!(on_bar(&mut editor), [Tool::Arrow, Tool::Rect, Tool::Pen, Tool::Zoom]);
+        // By its key as well; and the list is put away by the same button.
+        editor.key(Key::Char('l'), PLAIN);
+        assert_eq!((on_bar(&mut editor)[0], editor.flyout), (Tool::Line, None));
+        let line = button(&mut editor, Button::Tool(Tool::Line));
+        click(&mut editor, line, 3000);
+        click(&mut editor, line, 4000);
+        assert_eq!((editor.tool, editor.flyout), (Tool::Line, None));
+        // With the list open the tool is in hand already: the first drag
+        // draws, rather than putting the list away.
+        click(&mut editor, line, 5000);
+        assert!(editor.flyout.is_some());
+        drag(&mut editor, (200, 200), (500, 300));
+        assert_eq!((editor.shapes.len(), editor.flyout), (1, None));
+    }
+
+    #[test]
+    fn the_bar_begins_with_a_way_out_and_ends_with_what_is_done_with_the_picture() {
+        let mut editor = editor(1600, 900);
+        drag(&mut editor, (100, 100), (899, 699));
+        let layout = editor.layout();
+        let (bar, buttons) = (layout.bar.unwrap(), &layout.buttons);
+        assert_eq!(buttons[0].1, Button::Cancel);
+        assert_eq!(buttons.iter().rev().take(3).rev().map(|(_, button)| *button).collect::<Vec<_>>(), [Button::Save, Button::Places, Button::Copy]);
+        // None over another, all on the bar, and the words in their own.
+        assert!(buttons.windows(2).all(|pair| pair[0].0.right() <= pair[1].0.x));
+        assert!(buttons.iter().all(|(rect, _)| rect.x > bar.x && rect.right() < bar.right()));
+        for (rect, button) in buttons {
+            if let Some(label) = button.label() {
+                assert!(rect.w >= layout.side + editor.text.width(label, layout.px), "{label}");
+            }
+        }
     }
 
     #[test]

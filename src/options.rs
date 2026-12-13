@@ -229,7 +229,7 @@ Keys, once an area is selected:
   In text, Enter is a new line; Ctrl+Enter, Esc or a click elsewhere ends
   it; the arrows, Home, End and a click move the caret; Ctrl+V pastes;
   Ctrl+A picks all of it out, to be typed over
-  F fill     1-4 or the wheel: width of line   Shift: square, circle, 45\u{b0}
+  F outline, filled, both     1-4 or the wheel: width of line   Shift: square, circle, 45\u{b0}
   The dot inside each corner of the selection rounds the corners of the
   picture as it is dragged in; K does it by steps, and then not at all
   What is drawn is picked out, with the move tool in hand: drag it, or a
@@ -355,6 +355,8 @@ pub struct Options {
     pub clip: Option<PathBuf>,
     /// A file to put on the clipboard as a file, by where it is.
     pub clip_file: Option<PathBuf>,
+    /// What another hotshot left to be said in a note, where it is kept.
+    pub note: Option<PathBuf>,
     /// Pictures to try the settings of each kind of file on, in a window
     /// of their own, and convert; and a folder to write into instead of
     /// beside each.
@@ -441,6 +443,7 @@ fn defaults() -> Options {
         forget: false,
         clip: None,
         clip_file: None,
+        note: None,
         fine_tune: false,
         into: None,
         record: false,
@@ -497,7 +500,7 @@ fn pair(text: &str, mark: char) -> Option<(i32, i32)> {
 }
 
 fn takes_value(name: &str) -> bool {
-    ["show", "at", "clip", "fps", "record-format", "duration", "format", "quality", "aspect", "fixed", "monitor", "region", "delay", "output", "dir", "filename", "accent", "color", "fill-color", "window-frame", "window-theme", "window-bar", "size", "corner-radius", "rounded", "border-radius", "frame-radius", "opacity", "tool", "arrow-heads", "zoom", "dim", "enter", "windows", "font", "title", "place", "save-to", "backdrop", "padding", "photo", "frame-size", "convert", "export", "frame", "scale", "clip-file", "into"].contains(&name)
+    ["show", "at", "clip", "fps", "record-format", "duration", "format", "quality", "aspect", "fixed", "monitor", "region", "delay", "output", "dir", "filename", "accent", "color", "fill-color", "window-frame", "window-theme", "window-bar", "size", "corner-radius", "rounded", "border-radius", "frame-radius", "opacity", "tool", "arrow-heads", "zoom", "dim", "enter", "windows", "font", "title", "place", "save-to", "backdrop", "padding", "photo", "frame-size", "convert", "export", "frame", "scale", "clip-file", "note", "into"].contains(&name)
 }
 
 /// Sets one option, named the way the config file spells it. A flag
@@ -572,6 +575,7 @@ fn apply(options: &mut Options, name: &str, value: &mut dyn FnMut() -> Result<St
         // on the screen to be copied from, or text from the canvas.
         "clip" => options.clip = Some(path(&value()?)),
         "clip-file" => options.clip_file = Some(path(&value()?)),
+        "note" => options.note = Some(path(&value()?)),
         "fine-tune" => options.fine_tune = true,
         "into" => options.into = Some(path(&value()?)),
         "record" => options.record = true,

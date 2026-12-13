@@ -54,12 +54,24 @@ the whole screen. Then:
 |---|---|
 | `Enter` | copy to the clipboard |
 | `Ctrl+S` | save to `~/Pictures/Screenshots` |
-| `Ctrl+E` | open it on the canvas, with its shapes still editable (or the # button at the end of the bar) |
+| `Ctrl+E` | open it on the canvas, with its shapes still editable (or behind the bar's three dots) |
 | `Esc` | cancel |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo |
 
-The arrow beside Save lists where it saves to and, under Save as, what
-kind of file it writes, PNG, JPEG XL or WebP lossless, JPEG XL, AVIF,
+A small note then says where the picture was saved, or that it was
+copied, where you took it. It goes by itself after three seconds and
+never takes the keyboard; Show opens the folder. If the picture could
+not be saved the note says why and stays, to try again or copy it
+instead. Pictures asked for outright, as with `--full`, leave no note.
+
+On the bar, tools that are alike share a button, marked in its corner:
+click it for the others, or use their keys. The button shows whichever
+you used last. Recording, pinning, the canvas and the mouse pointer are
+behind the three dots.
+
+The arrow beside Save lists the folders it can save to: click one, or
+type a new one, and the picture is saved there at once. Under Save as is
+what kind of file it writes, PNG, JPEG XL or WebP lossless, JPEG XL, AVIF,
 WebP or JPEG, each with what this picture comes to in it, tried for real
 as the list opens; the kind chosen is kept for next time, as the folder
 is. Fine-tune…, at its end, opens the picture in a window of its own to
@@ -84,14 +96,16 @@ try each kind's settings side by side, and converts it into the folder.
 | `W` | frame: one of forty backdrops, with padding, a shadow, and a window round the picture (`1`-`8` while it is open): macOS, Windows 11, GNOME, KDE Plasma, Ubuntu, a browser, a terminal or none, light or dark as the picture is, with the title of the window you took in its bar; a window clicked loses its own title bar under it |
 | `M` | show or hide the mouse pointer in the screenshot |
 | `C` `I` | colors, color picker |
-| `F` | fill a rectangle or oval, or not |
+| `F` | a rectangle or oval as an outline, filled, or both |
 | `1`-`4` | line width and text size |
 
 Shapes stay editable: select one and a small bar appears above it with
 what you can change about it (color, width, font and text style) and
 buttons to bring it forward or send it backward (Shift-click for all the
-way), duplicate it or delete it. Rectangles and ovals have a border and
-a fill, each in its own color or none. An arrow is made of parts: a head
+way), duplicate it or delete it. Rectangles and ovals are an
+outline, filled, or both, in a click, each part in a color of its own
+that it keeps while it is off; the fill can be see-through with the
+border solid. An arrow is made of parts: a head
 at either end (filled, open, hollow, dot, ring, diamond, bar or none), a
 straight or elbow path, and a solid, dashed or dotted line, with a white
 edge for busy pictures. Boxes, ovals and arrows can be sketched, drawn
@@ -787,14 +801,14 @@ pastes it as a picture instead.
 
 ## Pinning
 
-`Ctrl+P`, the pin button, or `--pin` keeps the screenshot on screen in a
+`Ctrl+P`, Pin behind the three dots, or `--pin` keeps the screenshot on screen in a
 borderless window above all others. Drag to move it, scroll to resize
 it, press `Ctrl+C` to copy it again, and press `Esc` or double-click to
 close it. `hotshot --show pic.png` pins a PNG from a file.
 
 ## Recording
 
-`hotshot --record` (or `Ctrl+R`, or the record button) records the area
+`hotshot --record` (or `Ctrl+R`, or Record behind the three dots) records the area
 instead of taking a screenshot. The output is an MP4 at 60 frames per
 second by default, or a GIF, APNG or WebP if you pass `--record-format`
 or give `-o` a file name with that extension. A red outline marks the

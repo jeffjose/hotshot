@@ -156,8 +156,10 @@ pub struct Shape {
     /// Whether a rectangle or an oval has a border. One that has none is
     /// filled, or there would be nothing of it.
     pub border: bool,
-    /// How opaque it is, out of 256.
+    /// How opaque it is, out of 256; and how opaque the fill of a box or
+    /// an oval is besides, for one seen through with its border solid.
     pub opacity: u32,
+    pub fill_opacity: u32,
     /// How its text is set, as some of `BOLD`, `ITALIC`, `HIGHLIGHT`
     /// and `BULLETS` together.
     pub style: u8,
@@ -499,7 +501,7 @@ impl Shape {
             Tool::Zoom => vec![at, at, at, at],
             _ => vec![at, at],
         };
-        Shape { tool, color, stroke, filled: false, radius: 0.0, corners: None, gradient: None, points, text: String::new(), font_px: 16, nominal: 0, words: 0, section: false, face: 0, heads: [false, tool == Tool::Arrow], ends: [FILLED_HEAD; 2], dashed: false, dotted: false, halo: false, elbow: false, sketch: false, fill: 0xFFFFFF, hatch: false, pattern: PATTERN_LINES, rough: ROUGH_NORMAL, highlighter: false, link: String::new(), stamps: Vec::new(), step: None, border: true, opacity: 256, style: 0, number: 0, angle: 0.0, id: fresh_id(), stuck: [None; 2], align: 0, edge: CENTER, shadow: None, editing: false, form: FORM_BOX, titled: false, heading: false, region: 0, status: 0, votes: 0, routed: false, base: (0.0, 0.0), rounded: false, paper: 0, scale: 1.0, mask: RefCell::new(None), inside: RefCell::new(None) }
+        Shape { tool, color, stroke, filled: false, radius: 0.0, corners: None, gradient: None, points, text: String::new(), font_px: 16, nominal: 0, words: 0, section: false, face: 0, heads: [false, tool == Tool::Arrow], ends: [FILLED_HEAD; 2], dashed: false, dotted: false, halo: false, elbow: false, sketch: false, fill: 0xFFFFFF, hatch: false, pattern: PATTERN_LINES, rough: ROUGH_NORMAL, highlighter: false, link: String::new(), stamps: Vec::new(), step: None, border: true, opacity: 256, fill_opacity: 256, style: 0, number: 0, angle: 0.0, id: fresh_id(), stuck: [None; 2], align: 0, edge: CENTER, shadow: None, editing: false, form: FORM_BOX, titled: false, heading: false, region: 0, status: 0, votes: 0, routed: false, base: (0.0, 0.0), rounded: false, paper: 0, scale: 1.0, mask: RefCell::new(None), inside: RefCell::new(None) }
     }
 
     /// The shape as a line of a file, to be read back by `read`: its
@@ -521,7 +523,7 @@ impl Shape {
             u8::from(self.heads[0]),
             u8::from(self.heads[1]),
             format_args!(
-                "{},{},{},{},{},{}{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}:{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{}{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}:{},{},{},{},{},{},{},{},{},{},{}",
                 u8::from(self.dashed),
                 self.opacity,
                 self.style,
@@ -556,7 +558,8 @@ impl Shape {
                 link_word(&self.link),
                 self.pattern,
                 self.rough,
-                stamps_word(&self.stamps)
+                stamps_word(&self.stamps),
+                self.fill_opacity
             ),
             self.fill,
             self.number,
@@ -648,6 +651,9 @@ impl Shape {
         // And the stamps it has been given, which a file from before has
         // none of.
         shape.stamps = more.next().map(stamps_read).unwrap_or_default();
+        // And how opaque its fill is besides, which a file from before has
+        // not: as opaque as the rest of it.
+        shape.fill_opacity = more.next().and_then(|opacity| opacity.parse().ok()).unwrap_or(256).min(256);
         // The text has its new lines, its tabs and its backslashes said in
         // two letters each: put back one at a time, in order.
         let mut letters = text.chars();
@@ -2730,12 +2736,13 @@ impl Shape {
     /// or its gradient, worked out where each pixel is in it as it is
     /// unturned, so that it turns with it and is as smooth at any size.
     fn lay_fill(&self, canvas: &mut Canvas, mask: &Mask) {
-        let Some(gradient) = self.gradient else { return canvas.mask(mask, self.fill, self.opacity) };
+        let opacity = self.opacity * self.fill_opacity / 256;
+        let Some(gradient) = self.gradient else { return canvas.mask(mask, self.fill, opacity) };
         let (x, y, w, h) = self.frame();
         let centre = (x + w / 2.0, y + h / 2.0);
         let (sin, cos) = (-self.angle).sin_cos();
         let (from, to) = (self.fill, gradient.to);
-        canvas.mask_painted(mask, self.opacity, move |px, py| {
+        canvas.mask_painted(mask, opacity, move |px, py| {
             // The pixel's middle, from the box's, turned back square.
             let (dx, dy) = (px as f32 + 0.5 - centre.0, py as f32 + 0.5 - centre.1);
             let (lx, ly) = (dx * cos - dy * sin, dx * sin + dy * cos);
@@ -4201,7 +4208,7 @@ mod tests {
         // And one from before any of them has none of them: no link, lines,
         // drawn as loosely as ever.
         let plain = Shape::new(Tool::Rect, 0x123456, 3.0, (1.0, 2.0)).write();
-        let older = plain.replacen(",0,-,-,-,0,0,0,0,0,0:0,0,0,0,0,-,-,0,1,-\t", "\t", 1);
+        let older = plain.replacen(",0,-,-,-,0,0,0,0,0,0:0,0,0,0,0,-,-,0,1,-,256\t", "\t", 1);
         assert_ne!(older, plain);
         let back = Shape::read(&older).unwrap();
         assert_eq!((back.edge, back.shadow, back.link.as_str(), back.pattern, back.rough), (CENTER, None, "", PATTERN_LINES, ROUGH_NORMAL));
@@ -4277,7 +4284,7 @@ mod tests {
         table.stamps.clear();
         let line = table.write();
         assert!(Shape::read(&line).unwrap().stamps.is_empty());
-        let older = line.replacen(",-\t", "\t", 1);
+        let older = line.replacen(",-,256\t", "\t", 1);
         assert_ne!(older, line);
         assert!(Shape::read(&older).unwrap().stamps.is_empty());
     }

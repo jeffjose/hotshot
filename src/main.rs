@@ -22,6 +22,7 @@ mod editor;
 mod frame;
 mod history;
 mod home;
+mod note;
 mod options;
 mod output;
 mod pin;
@@ -283,6 +284,11 @@ fn run(mut options: Options, started: Instant) -> x11::Result<ExitCode> {
         studio::run(&options.files, &options)?;
         return Ok(ExitCode::SUCCESS);
     }
+    // What another hotshot left to be said.
+    if let Some(file) = &options.note {
+        note::run(file)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(file) = &options.show {
         pin::show(file, options.at, &options)?;
         return Ok(ExitCode::SUCCESS);
@@ -313,6 +319,8 @@ fn run(mut options: Options, started: Instant) -> x11::Result<ExitCode> {
     if wayland {
         display.manage();
     }
+    // What the last one left to say is not to be in this picture.
+    note::dismiss(&display)?;
     trace("display opened");
     // The pointer as it is now, before it is made hotshot's own: to go
     // in the picture if it is wanted there, now or by the button for it.
@@ -412,6 +420,9 @@ fn run(mut options: Options, started: Instant) -> x11::Result<ExitCode> {
         drop(display);
         return recorded(area, screen, &options);
     }
+    // One taken by hand is said to be done where it was taken. One asked
+    // for outright, by a script as like as not, is not.
+    let noted = named.is_none() || options.edit;
     let taken = match (named, options.edit) {
         (Some(area), false) => {
             let how = if said != Finish::NONE { said } else { Finish { save: true, ..Finish::NONE } };
@@ -547,41 +558,83 @@ fn run(mut options: Options, started: Instant) -> x11::Result<ExitCode> {
         pin::leave(&png, (taken.area.x - (taken.width - taken.area.w) / 2, taken.area.y - (taken.height - taken.area.h) / 2))?;
         trace("left on the screen");
     }
+    // What it takes to open this one again, for `--reopen`: before it is
+    // saved, which may not come off.
+    if let Some((area, pixels, shapes)) = &taken.keep {
+        output::keep_for_reopening(*area, pixels, shapes);
+        trace("kept to be opened again");
+    }
+    let mut saved = None;
     if how.save {
         let other = if format == output::Format::Png { None } else { Some(pack(format)?) };
         let file = other.as_ref().unwrap_or(&png);
         // Into the folder Save was last pointed at, of those there are.
         let dir = taken.folder.as_ref().or(options.places.get(taken.place)).unwrap_or(&options.dir);
-        match &options.output {
-            Some(path) => {
-                output::save_as(path, file)?;
+        let done = match &options.output {
+            Some(path) => output::save_as(path, file).map(|()| path.clone()),
+            None => output::save(dir, &options.filename, format.ending(), file),
+        };
+        match done {
+            Ok(path) => {
                 debug!("saved {}", path.display());
-            }
-            None => {
-                let saved = output::save(dir, &options.filename, format.ending(), file)?;
-                debug!("saved {}", saved.display());
-                // Into a folder used lately or typed in: kept first among
-                // those, to pick again.
-                if let Some(folder) = &taken.folder {
-                    options::remember_folder(folder);
+                if options.output.is_none() {
+                    // Into a folder used lately or typed in: kept first
+                    // among those, to pick again.
+                    if let Some(folder) = &taken.folder {
+                        options::remember_folder(folder);
+                    }
+                    println!("{}", path.display());
                 }
-                println!("{}", saved.display());
+                saved = Some(path).filter(|path| path != std::path::Path::new("-"));
+            }
+            // Started from a key, there is no terminal for what went wrong
+            // to be read on: said where the picture was, with the picture
+            // still to be had.
+            Err(error) => {
+                if noted {
+                    let png = if png.is_empty() { pack(output::Format::Png)? } else { png };
+                    let kept = note::Kept { png, file: other.unwrap_or_default(), name: options.filename.clone(), ending: format.ending().into() };
+                    let kept = if kept.file.is_empty() { note::Kept { file: kept.png.clone(), ..kept } } else { kept };
+                    let dir = options.output.as_ref().and_then(|path| path.parent()).unwrap_or(dir);
+                    note::leave(note::Said::Unsaved(dir.to_path_buf(), error.clone()), taken.area, (taken.width, taken.height, &taken.pixels), kept);
+                }
+                return Err(error.into());
             }
         }
         trace("saved");
     }
-    // What it takes to open this one again, for `--reopen`.
-    if let Some((area, pixels, shapes)) = &taken.keep {
-        output::keep_for_reopening(*area, pixels, shapes);
-        trace("kept to be opened again");
-    }
+    let whole = (taken.width, taken.height, &taken.pixels[..]);
     if how.copy {
         // Under Wayland by the clipboard's own keeper there, where
         // that is installed; and by X11's otherwise, as ever.
         if !(wayland && wayland::copy(&png, "image/png")) {
-            clipboard::offer(display, png)?;
+            let kept = if noted { png.clone() } else { Vec::new() };
+            let me = std::process::id();
+            let offered = clipboard::offer(display, png);
+            // The one left handing it over comes back here too, once
+            // something else has been copied: long after.
+            if std::process::id() != me {
+                return offered.map(|()| ExitCode::SUCCESS);
+            }
+            if let Err(error) = offered {
+                if noted {
+                    note::leave(note::Said::Uncopied(error.to_string()), taken.area, whole, note::Kept { png: kept, ..note::Kept::default() });
+                }
+                return Err(error);
+            }
         }
         trace("on the clipboard");
+    }
+    // Said where it was taken, now that it is done.
+    if noted {
+        let said = match saved {
+            Some(file) => Some(note::Said::Saved(file, how.copy)),
+            None => how.copy.then_some(note::Said::Copied),
+        };
+        if let Some(said) = said {
+            note::leave(said, taken.area, whole, note::Kept::default());
+            trace("a note left");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
